@@ -125,10 +125,15 @@ class GenerationParamsNotInKeyTest(SimpleTestCase):
     def test_budget_change_keeps_s3_cache(self):
         from unittest.mock import patch
         from core import summary
+        # ★ 2026-11-27：S3 改为读 raw_text 全文分片压缩。这里用未超单片上限
+        #   的原文（≤ SUMMARY_S3_CHUNK_CHARS），保持「单次调用」语义不变，
+        #   专测「缓存 key 不含生成参数（预算）」这条不变量。
+        body = "正文" * 700  # 1400 字：> S3_CHARS(1200) 触发，< 单片(3000) 单次压缩
         item = {"id": 9, "feed_id": 1, "category_id": 2, "title": "长文",
-                "text": "正文" * 2000, "raw_len": 4000, "kind": "normal",
-                "summary": "", "truncated": False, "url": "https://e.com/9",
-                "rated": True, "level": 2, "published_at": None}
+                "text": body, "raw_text": body, "raw_len": len(body),
+                "kind": "normal", "summary": "", "truncated": False,
+                "url": "https://e.com/9", "rated": True, "level": 2,
+                "published_at": None}
         stats = self._stats()
         with patch.object(summary, "_call",
                           return_value=("摘要" * 30, "")) as call:

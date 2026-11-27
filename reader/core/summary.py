@@ -33,7 +33,7 @@ from core import costreport as cr
 from core import llm, promptspec, settingkit as sk
 from core import reportstore, summarycache
 from core.citeguard import (  # noqa: F401  抽出的公共层，re-export 保既有引用不变
-    CITE_MISS, CITE_RETRY, _call, _call_cited, _strip_fence,
+    CITE_MISS, CITE_RETRY, _call, _call_cited, _strip_fence, fresh_stats,
 )
 from core.datasource import get_datasource, new_datasource
 from core.logkit import fields
@@ -75,7 +75,8 @@ from core.reporttext import (  # noqa: F401,E402
     _cite_coverage, _cut, _name_map, _numbers, _point_coverage,
     _quote, _render_item, _sig, _uncited_categories, _uncovered_note,
     build_items, cap_feed_l1, classify_kind, condense, count_cites, deep_link,
-    annotate_quotes, entry_url_map, feed_name, internalize_cites, level_label,
+    annotate_quotes, entry_url_map, entry_raw, feed_name, internalize_cites,
+    level_label,
     number_audit,
     space_cites,
 )
@@ -190,6 +191,38 @@ S3_USER = """把下面这篇文章压缩成 100–200 字的中文摘要。
 <article>
 {body}
 </article>"""
+
+# ★ 2026-11-27：S3 改为全文分片压缩（不再截断）。超长文按段落/引文边界
+#   均衡切片、逐片压缩成「笔记」，最后一次合并成 100–200 字摘要。分片函数
+#   复用 `conversation.split_body` / `_balance_quotes`（同一套「不丢字、断在
+#   安全边界」的切片），只换 prompt——那里是问答式取材，这里是速读式压缩。
+S3_CHUNK_SYSTEM = S3_SYSTEM
+
+S3_CHUNK_USER = """上面的材料是一篇长文按顺序切出的**第 {i}/{n} 片**（全文共 {n} 片，本片约 {size} 字），你只看到这一片。请为本片做「压缩笔记」：
+
+1. 只依据【本片正文】，提炼事实、数字、结论、可操作信息；删掉铺垫、客套、广告。
+2. 保留所有具体数字（金额、百分比、日期、版本号、标的名）。
+3. 每条用「- 」开头，尽量短；本片没有实质内容就只写一行「（本片无实质内容）」。
+4. **不要下全文结论**：不要写「总结」「总体来看」「作者的核心论断是」这类收束语，不要推测其它片写了什么。
+5. **保留发言归属**：`【引文】` 是引用块，不要默认算作作者本人的判断；本片之外的内容一个字都不要编。
+
+<chunk>
+{body}
+</chunk>"""
+
+S3_MERGE_SYSTEM = S3_SYSTEM
+
+S3_MERGE_USER = """下面是一篇长文按顺序分 {n} 片压缩出的笔记，请综合**全部**笔记，合并成一段 100–200 字的中文摘要。
+
+要求：
+1. 按原文顺序整合，覆盖各片要点，不要只用前几片；把「（本片无实质内容）」当成该片确实没有。
+2. 只保留事实、数字、结论、可操作信息；保留所有具体数字（金额、百分比、日期、版本号、标的名）。
+3. 不要评价，不要补充笔记里没有的内容，不要输出引用行。
+4. **保留发言归属**：`【引文】` 是引用块，不要默认算作作者本人的判断。
+
+<notes>
+{body}
+</notes>"""
 
 S2_SYSTEM = ("你是信息汇总助手。按主题合并同源内容，不逐条罗列；"
              "每条要点后带引用；只输出汇总正文，不要前后缀。")
@@ -328,6 +361,8 @@ def _prompt_sig(*parts) -> str:
 
 
 S3_SIG = _prompt_sig(S3_SYSTEM, S3_USER)
+S3_CHUNK_SIG = _prompt_sig(S3_CHUNK_SYSTEM, S3_CHUNK_USER)
+S3_MERGE_SIG = _prompt_sig(S3_MERGE_SYSTEM, S3_MERGE_USER)
 S2_SIG = _prompt_sig(S2_SYSTEM, S2_USER)
 S2_MERGE_SIG = _prompt_sig(S2_SYSTEM, S2_MERGE_USER)
 S1_SIG = _prompt_sig(S1_SYSTEM, S1_USER)
@@ -356,44 +391,172 @@ def _level_brief(items) -> str:
     return " / ".join(parts) or "无"
 
 
+def _s3_one(it, body, stats, run_id, reserve, no_cache=False):
+    """单段（全文未超单片上限）压缩成 100–200 字摘要。返回 (text, err)。"""
+    payload = {"mode": "one", "entry_id": it["id"], "text": body,
+               "prompt": S3_SIG, "model": _model_name()}
+    return _cached(
+        "s3", it["id"], payload, stats,
+        lambda: _call("summary_entry", S3_SYSTEM,
+                      S3_USER.format(body=body), stats,
+                      feed_id=it["feed_id"], category_id=it["category_id"],
+                      run_id=run_id, max_tokens=settings.SUMMARY_S3_MAX_TOKENS,
+                      tag=f"S3 单篇 #{it['id']}",
+                      label=(it["title"] or "")[:18], reserve=reserve,
+                      retry_on_truncated=True, entry_id=it["id"],
+                      # ★ 走 agnes 优先 + ds 兜底（2×30s 快降级），见 provider_route。
+                      route_task="summary_s3"),
+        min_len=40, no_cache=no_cache,
+        meta={"entry_id": it["id"], "title": (it["title"] or "")[:40]})[:2]
+
+
+def _s3_chunked(it, body, stats, run_id, reserve, no_cache=False):
+    """超长全文分片压缩再合并。返回 (text, err)。
+
+    ★ 复用 conversation.split_body 的均衡切片（不丢字、断在段落/引文边界、
+      片数无上限），逐片「压缩笔记」后一次性合并成 100–200 字摘要。
+      单片失败继续、笔记里写明缺口，全部失败才认输 —— 与 wiki 分片同一取舍。
+    """
+    from core import conversation
+
+    chunks = conversation.split_body(body, settings.SUMMARY_S3_CHUNK_CHARS, 9999)
+    n = len(chunks)
+    if n <= 1:
+        # 切片后仍是单片（理论上到不了这里，除非 chunk_chars 被调大）
+        return _s3_one(it, body, stats, run_id, reserve, no_cache=no_cache)
+    notes, failed = [], []
+    pos = 0
+    for i, chunk in enumerate(chunks, 1):
+        starts_inside = conversation._quote_depth(body[:pos]) > 0
+        pos += len(chunk)
+        seg = conversation._balance_quotes(chunk, starts_inside)
+        payload = {"mode": "chunk", "entry_id": it["id"], "i": i, "n": n,
+                   "text": seg, "prompt": S3_CHUNK_SIG, "model": _model_name()}
+        text, err, _hit = _cached(
+            "s3", it["id"], payload, stats,
+            lambda: _call("summary_entry", S3_CHUNK_SYSTEM,
+                          S3_CHUNK_USER.format(i=i, n=n, size=len(chunk), body=seg),
+                          stats, feed_id=it["feed_id"], category_id=it["category_id"],
+                          run_id=run_id, max_tokens=settings.SUMMARY_S3_MAX_TOKENS,
+                          tag=f"S3 分片 #{it['id']} {i}/{n}",
+                          label=(it["title"] or "")[:18], reserve=reserve,
+                          retry_on_truncated=True, entry_id=it["id"],
+                          route_task="summary_s3"),
+            min_len=1, no_cache=no_cache,
+            meta={"entry_id": it["id"], "chunk": f"{i}/{n}"})
+        if stats.get("gate_stop"):
+            return "", "达到单次调用上限"
+        if err or not text:
+            failed.append(i)
+            notes.append(f"### 第 {i}/{n} 片\n（压缩失败：{err or '空输出'}）")
+        else:
+            notes.append(f"### 第 {i}/{n} 片\n{_strip_fence(text)}")
+    if not notes:
+        return "", "全部分片压缩失败"
+    material = "\n\n".join(notes)
+    payload = {"mode": "merge", "entry_id": it["id"], "n": n,
+               "text": material, "prompt": S3_MERGE_SIG, "model": _model_name()}
+    text, err, _hit = _cached(
+        "s3", it["id"], payload, stats,
+        lambda: _call("summary_entry", S3_MERGE_SYSTEM,
+                      S3_MERGE_USER.format(n=n, body=material), stats,
+                      feed_id=it["feed_id"], category_id=it["category_id"],
+                      run_id=run_id, max_tokens=settings.SUMMARY_S3_MAX_TOKENS,
+                      tag=f"S3 合并 #{it['id']}",
+                      label=(it["title"] or "")[:18], reserve=reserve,
+                      retry_on_truncated=True, entry_id=it["id"],
+                      route_task="summary_s3"),
+        min_len=40, no_cache=no_cache,
+        meta={"entry_id": it["id"], "n": n, "failed": len(failed)})
+    return text, err
+
+
 def _s3_pass(items, stats, run_id, no_cache=False):
-    """超长单篇 → 100–200 字摘要（单独一次调用；输入指纹不变可复用）。"""
+    """超长单篇 → 100–200 字摘要（全文分片压缩；输入指纹不变可复用）。
+
+    ★ 2026-11-27：读 `raw_text`（原文）而非 `text`（condense 截断后的残文），
+      超单片上限走分片压缩再合并 —— 截断丢的信息 S3 现在补得回。
+    """
     long_items = [it for it in items
                   if it["kind"] == "normal" and it["raw_len"] > settings.SUMMARY_S3_CHARS]
     reserve = int(settings.SUMMARY_S0_RESERVE)
     for it in long_items:
-        body = it["text"][:12000]
-        # ★ 缓存只认「输入」：正文 + prompt 指纹 + 模型。
-        #   温度 / max_tokens 是生成参数，不是外部输入；改预算不该让文章重跑。
-        payload = {"mode": "one", "entry_id": it["id"], "text": body,
-                   "prompt": S3_SIG, "model": _model_name()}
-        text, err, _cached_hit = _cached(
-            "s3", it["id"], payload, stats,
-            lambda: _call("summary_entry", S3_SYSTEM,
-                          S3_USER.format(body=body), stats,
-                          feed_id=it["feed_id"], category_id=it["category_id"],
-                          run_id=run_id, max_tokens=settings.SUMMARY_S3_MAX_TOKENS,
-                          tag=f"S3 单篇 #{it['id']}",
-                          label=(it["title"] or "")[:18], reserve=reserve,
-                          # ★★ 2026-11-10：S3 的输出有**硬上限**（100–200 字），撞顶几乎
-                          #   都是推理链吃配额，所以「翻倍重试」在这里是正解 ——
-                          #   与 wiki 分组相反（那里输出随候选条数涨，正解是拆批）。
-                          #   不开这个开关的后果实测过：4 次把断在逗号上的半句话当成了
-                          #   摘要（11-10 日报 #8346），报告头只能干巴巴告警一句。
-                          retry_on_truncated=True,
-                          # 记账带上 entry_id：此前全是 NULL，「S3 单篇 #8346」在成本页
-                          # 对不回具体文章。
-                          entry_id=it["id"]),
-            min_len=40, no_cache=no_cache,
-            meta={"entry_id": it["id"], "title": (it["title"] or "")[:40]})
+        body = it.get("raw_text") or it["text"]
+        if len(body) > settings.SUMMARY_S3_CHUNK_CHARS:
+            text, err = _s3_chunked(it, body, stats, run_id, reserve, no_cache=no_cache)
+        else:
+            text, err = _s3_one(it, body, stats, run_id, reserve, no_cache=no_cache)
         if stats.get("gate_stop"):
             break
         if err or len(text) < 40:
+            # ★ 失败兜底退回截断原文（不再只有残文，raw_text 也在 item 上）
             it["summary"] = f"（S3 压缩失败，保留截断原文）\n{it['text'][:600]}"
             continue
         it["summary"] = _strip_fence(text)[:1200]
         stats["s3"] += 1
     return long_items
+
+
+# ==================================================================== S3 预热（平时分散）
+def warm_s3(entry, *, category_id=None, feed_title=None, level=None,
+            force_level_check=True):
+    """分级落库后「顺手」预热单篇 S3 摘要，写进 summarycache。
+
+    ★ 为什么放这里（2026-11-27）：S3 摘要现在日报时才集中算，成本集中在 07:30 那
+      一次。分级（triage）每 5 分钟常驻、翻译常驻，把 S3 摘要也分散到分级判定后
+      顺手做，日报时只需处理补救刷新新来的文章 —— 削峰、降本、且 S3 走 agnes
+      几乎零成本。
+
+    挂载点：triage 写 EntryRating（reason="llm"）之后，只对非 L0 超长文预热。
+    L0 会被 build_items 丢弃、根本不进日报，预热它等于白花钱（最该省的钱）。
+
+    ★ 记账：S3 本质是日报的派生内容（kind=summary_entry），钱记 POOL_SUMMARY，
+      借的是 triage 的节奏 —— 必须显式过 summary 池的 gate（_call 的 pool 默认
+      POOL_SUMMARY + budget_stop 双闸），绝不继承 triage 的 POOL_TRIAGE 闸。
+
+    返回 "warmed" / "skip:l0" / "skip:short" / "skip:gate" / "cached" / "err:…"。
+    失败静默（返回 err 字符串），不抛异常 —— 预热是「顺手做」，绝不能反过来拖垮
+    分级主循环。
+    """
+    try:
+        raw, is_quote = entry_raw(entry)
+    except Exception as exc:  # noqa: BLE001  content 异常/None 都当不可预热
+        return f"err:entry_raw:{exc}"
+    if force_level_check and level is not None and level <= 0:
+        return "skip:l0"
+    if len(raw) <= settings.SUMMARY_S3_CHARS:
+        return "skip:short"
+    # kind 判定：只有 normal（有实质正文）才值得全文压缩；title_only/reply/repost
+    # 走规则层一句话压缩即可，S3 不做无意义的全文摘要。
+    text_probe, _trunc = condense(raw, settings.SUMMARY_MATERIAL_CHARS)
+    if classify_kind(entry.title or "", text_probe, is_quote=is_quote) != "normal":
+        return "skip:kind"
+
+    it = {
+        "id": entry.id,
+        "feed_id": entry.feed_id,
+        "category_id": category_id,
+        "feed_title": feed_title or entry.feed_title or f"#{entry.feed_id}",
+        "title": (entry.title or "").strip(),
+        "text": text_probe,
+        "raw_text": raw,
+        "raw_len": len(raw),
+    }
+    stats = fresh_stats()
+    reserve = int(settings.SUMMARY_S0_RESERVE)
+    if len(raw) > settings.SUMMARY_S3_CHUNK_CHARS:
+        text, err = _s3_chunked(it, raw, stats, None, reserve)
+    else:
+        text, err = _s3_one(it, raw, stats, None, reserve)
+    if stats.get("gate_stop"):
+        return "skip:gate"
+    if err:
+        return f"err:{err}"
+    if stats.get("reused", {}).get("s3"):
+        return "cached"
+    if len(text) < 40:
+        return "err:too_short"
+    return "warmed"
 
 
 def _s2_one(feed_id, cat_id, title, items, stats, run_id, window_label,
@@ -1088,6 +1251,23 @@ def _header(day, start, end, row, stats) -> list:
         lines.append(f"> 单源 L1 过多：{stats['dropped_l1']} 条低价值/普通内容未纳入"
                      f"（每源保留最近 {settings.SUMMARY_FEED_L1_KEEP} 条 L1；"
                      "L2/L3 全部保留）")
+    # ★ agnes 兜底率（2026-11-27）：S3 单篇摘要走 agnes 优先 + ds 兜底，兜底率是
+    #   agnes 稳定性的直接信号（429/401/超时/空响应都算降级）。当天样本太小时
+    #   看绝对值即可；没有 agnes 调用（开关没开/没配 key）则不展示。
+    af = stats.get("agnes_fallback")
+    if af is None:
+        try:
+            af = cr.agnes_fallback_rate(
+                cr.Range("today", day, day), kind="summary_entry")
+        except Exception:  # noqa: BLE001  账本统计失败不该拖垮头部渲染
+            af = None
+        stats["agnes_fallback"] = af
+    if af and af.get("total"):
+        rate = af.get("rate")
+        rate_s = f"{rate:.0%}" if rate is not None else "—"
+        lines.append(
+            f"> Agnès 兜底率（S3 单篇，当日）：{af['failed']}/{af['total']} 次降级"
+            f"（{rate_s}）" + (" ⚠️ 偏高，建议关注" if rate and rate >= 0.2 else ""))
     if stats.get("truncated"):
         # ★ 推理模型共享预算，被截断必须写在最显眼处，否则读的人会把半截当全文。
         #   ★★ 一行字要能自解释：`S2 feed=37(5000)` 没人看得懂 —— 必须带上

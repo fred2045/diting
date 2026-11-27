@@ -76,6 +76,9 @@ GROUPS = [
               help="失败后最多自动重试几次，超过只列在缺口页等人点"),
         Field("summary_max_calls", "单次运行调用上限", "int", "instant", 5, 200,
               help="一次日报最多调多少次 LLM"),
+        Field("summary_s3_prefer_agnes", "单篇摘要优先 Agnès", "bool",
+              help="S3 单篇摘要（含分级后预热）优先走 Agnès（免费但限速），失败自动回退"
+                   "DeepSeek；需配置 AGNES_API_KEY。S2/S1/S0 汇总与合成仍走 DeepSeek"),
     ]),
     Group("translate", "标题翻译", [
         Field("translate_enabled", "启用标题翻译", "bool",

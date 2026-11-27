@@ -400,6 +400,36 @@ def classify_provider_error(err: str) -> str:
     return "transient"
 
 
+def agnes_fallback_rate(rng: Range, kind: Optional[str] = None) -> dict:
+    """agnes 兜底率：区间内 agnes 调用里 `ok=False`（降级到 deepseek）的占比。
+
+    ★ 口径（2026-11-27，日报头部统计用）：chat_recorded_with_fallback 在 agnes 失败时
+      多记一行 `ok=False` 的 agnes 账 + 一行 deepseek 兜底账。所以「agnes 调用里
+      ok=False 的比例」= 兜底率，直接反映 agnes 稳定性（429/401/超时/空响应都算）。
+    ★ `kind` 非空则只统计该 kind（如 "summary_entry" 只看 S3 单篇摘要，覆盖「平时
+      预热 + 日报」两路）；None = 所有走 agnes 的任务（translate/triage/wiki_related/
+      summary_s3 合并看整体健康度）。
+    ★ 没有 agnes 调用（开关没开 / 没配 key）→ rate=None（调用方据此决定不展示）。
+    """
+    qs = LlmUsage.objects.filter(
+        ts__gte=_at(rng.start), ts__lt=_at(rng.end + timedelta(days=1)),
+        provider="agnes",
+    )
+    if kind:
+        qs = qs.filter(kind=kind)
+    total = 0
+    failed = 0
+    for r in qs:
+        total += 1
+        if not r.ok:
+            failed += 1
+    return {
+        "total": total,
+        "failed": failed,
+        "rate": (failed / total if total else None),
+    }
+
+
 def chat_recorded_with_fallback(kind, messages, *, primary="agnes",
                                 fallback="deepseek", pool=None,
                                 primary_params=None, **kwargs) -> ChatResult:

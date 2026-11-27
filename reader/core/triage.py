@@ -718,6 +718,19 @@ def _run_once(feed_ids=None, dry_run=False, max_calls=None):
                     # L3 处置 = 只通知，不加星（星是读者的手动确认）
                     stats["l3_notified"] += _notify_l3(e, reason)
 
+                # ★ S3 预热（2026-11-27）：分级真判过（reason=llm）且非 L0 的超长文，
+                #   顺手把单篇摘要算好写进缓存 —— 日报时就不用集中烧这一批。
+                #   L0 会被 build_items 丢弃，预热是白花钱；fail_open/default 不预热
+                #   （级别不可信 / 刻意零成本不读正文）。
+                #   失败静默（warm_s3 内部吞异常），绝不反过来拖垮分级主循环。
+                if reason == "llm" and level > 0:
+                    try:
+                        from core import summary as _summary_mod
+                        _summary_mod.warm_s3(
+                            e, category_id=category_id, feed_title=title, level=level)
+                    except Exception:  # noqa: BLE001  预热失败不该影响分级
+                        pass
+
             if stats["budget_stop"]:
                 break
         if stats["budget_stop"]:

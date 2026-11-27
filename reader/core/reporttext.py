@@ -328,6 +328,31 @@ def _unrated_reason(r, meta: dict):
     return "pending" if meta.get("has_criteria") else "no_criteria"
 
 
+def entry_raw(e) -> tuple:
+    """从 Entry 构造「完整原文」（剥广告 / 引文边界后、condense 截断前）。
+
+    返回 (raw, is_quote)。★ S3 全文分片压缩读这个 raw，而不是读 condense 截断后的
+    text —— 截断丢的信息 S3 补不回（2026-11-27：S3 曾读 text 残文，中间段永久丢失）。
+    ★ 抽成独立纯函数供 build_items 与 S3 预热（summary.warm_s3）共用，避免复制两份
+      导致 raw 构造逻辑漂移（同一处漏改，日报和预热就各出一个口径）。
+    """
+    head_html, tail_html, is_quote = split_rsshub_quote(e.content or "")
+    if is_quote:
+        # ★ 引用转发的正文主体是**被引用方**写的，不是他的话。实测 feed 29 昨天那 34 条：
+        #   本人 1960 字、被引用方 7225 字（79%）—— 原样灌进 prompt 等于让模型读一堆
+        #   他没说过的话，S2 的预算就是这么被撑爆的。只留他的点评 + 引文的"提子"。
+        head, tail = to_plain(head_html), to_plain(tail_html)
+        tail = tail[:settings.SUMMARY_QUOTE_CHARS]
+        raw = (head + ("\n【引文】" + tail + "【/引文】" if tail else "")).strip()
+    else:
+        # ★ 普通正文里的 <blockquote> 同样要留边界（见 annotate_quotes），
+        #   但不能走上面的截断分支：长文里的一段引用不该让整条失去 S3 压缩。
+        raw = annotate_quotes(e.content or "")
+    # ★ 源站塞进正文的「给 AI 的指令」必须在这里剥掉：它会被模型当成要求执行，
+    #   于是日报每期都以「你看到的内容可能由第三方 AI…」开头（2026-10-17 实测）。
+    return strip_boilerplate(raw), is_quote
+
+
 def build_items(entries, ratings: dict, meta: dict) -> list:
     """把 Entry → 素材 dict；跳过分级 L0（已读、fail-open、未评级且源默认 L0 都不进总结）。
 
@@ -350,21 +375,7 @@ def build_items(entries, ratings: dict, meta: dict) -> list:
         if r is None and feed_default == 0:
             continue
         published = e.published_at or e.created_at
-        head_html, tail_html, is_quote = split_rsshub_quote(e.content or "")
-        if is_quote:
-            # ★ 引用转发的正文主体是**被引用方**写的，不是他的话。实测 feed 29 昨天那 34 条：
-            #   本人 1960 字、被引用方 7225 字（79%）—— 原样灌进 prompt 等于让模型读一堆
-            #   他没说过的话，S2 的预算就是这么被撑爆的。只留他的点评 + 引文的"提子"。
-            head, tail = to_plain(head_html), to_plain(tail_html)
-            tail = tail[:settings.SUMMARY_QUOTE_CHARS]
-            raw = (head + ("\n【引文】" + tail + "【/引文】" if tail else "")).strip()
-        else:
-            # ★ 普通正文里的 <blockquote> 同样要留边界（见 annotate_quotes），
-            #   但不能走上面的截断分支：长文里的一段引用不该让整条失去 S3 压缩。
-            raw = annotate_quotes(e.content or "")
-        # ★ 源站塞进正文的「给 AI 的指令」必须在这里剥掉：它会被模型当成要求执行，
-        #   于是日报每期都以「你看到的内容可能由第三方 AI…」开头（2026-10-17 实测）。
-        raw = strip_boilerplate(raw)
+        raw, is_quote = entry_raw(e)
         text, truncated = condense(raw, settings.SUMMARY_MATERIAL_CHARS)
         items.append({
             "id": e.id,
@@ -378,6 +389,10 @@ def build_items(entries, ratings: dict, meta: dict) -> list:
             "published_at": published,
             "published_local": published.strftime("%m-%d %H:%M") if published else "—",
             "text": text,
+            # ★ 完整原文（剥 boilerplate / 引文边界后、condense 截断前）。
+            #   S3 全文分片压缩读这个，而不是读被截断的 text —— 截断丢的信息
+            #   S3 补不回（2026-11-27：S3 曾读 text 残文，中间段永久丢失）。
+            "raw_text": raw,
             "raw_len": len(raw),
             "truncated": truncated,
             "is_quote": is_quote,

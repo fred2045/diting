@@ -258,7 +258,17 @@ SUMMARY_MAX_ATTEMPT = int(env("SUMMARY_MAX_ATTEMPT", "3"))       # 单日自动�
 SUMMARY_GAP_LOOKBACK_DAYS = int(env("SUMMARY_GAP_LOOKBACK_DAYS", "30"))
 # 分层阈值（S3 单篇 → S2 按源 → S1 按分类 → S0 全局；S=summary，不是分级 L）
 # ★ 命名于 2026-10-29 从 L1/L2/L3/L0 改为 S3/S2/S1/S0：与分级 L 前缀彻底分开。
-SUMMARY_S3_CHARS = int(env("SUMMARY_S3_CHARS", "3000"))       # 单篇 > 此字数走 S3 压缩
+# ★ 2026-11-27：S3 触发阈值对齐素材上限（1200）。语义变成「超过素材上限
+#   的正文一律走 S3 全文压缩」——此前 1200~3000 区间被 condense 截断丢信息却
+#   不压缩（两头不讨好），3000+ 虽走 S3 但读的是已截断的残文。现在 S3 读
+#   全文分片压缩，凡会被截断的文章都交给 S3，信息不再丢。
+SUMMARY_S3_CHARS = int(env("SUMMARY_S3_CHARS", "1200"))       # 单篇 > 此字数走 S3 全文压缩
+# ★ S3 单篇摘要优先走 Agnès（2026-11-27）：免费侧降本，失败自动回退 DeepSeek。
+#   覆盖日报 S3 与分级后预热（summary.warm_s3）。S2/S1/S0 汇总与合成仍走 DeepSeek。
+SUMMARY_S3_PREFER_AGNES = env("SUMMARY_S3_PREFER_AGNES", "0") == "1"
+# ★ S3 全文分片的单片字数（2026-11-27）：复用 wiki 对话 split_body 的均衡切片，
+#   每片目标字数，片数无上限（超长文自动加片，绝不丢尾部）。
+SUMMARY_S3_CHUNK_CHARS = int(env("SUMMARY_S3_CHUNK_CHARS", "3000"))
 SUMMARY_S2_MIN = int(env("SUMMARY_S2_MIN", "8"))              # 单源 ≥ 此条数走 S2
 # ★ 单源条目超过此数 → 先分批各自汇总、再合并成一段（core/summary.py `_s2_pass`）。
 #   起因（实测）：某源一个窗口 34 条同源动态，一次做同主题去重/合并

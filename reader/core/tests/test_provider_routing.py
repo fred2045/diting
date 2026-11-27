@@ -483,3 +483,51 @@ class TriageMixedVoteTest(SimpleTestCase):
         self.assertEqual(level, 3)
         self.assertEqual(info["counts"], {"3": 3}, "三票全由 ds 兜住，票箱完整")
 
+
+class AgnesFallbackRateTest(TestCase):
+    """日报头部「Agnès 兜底率」：从账本算 agnes 调用里 ok=False 的占比。
+
+    ★ 不用在 setUp 里 `LlmUsage.objects.all().delete()`：TestCase 每个用例都在
+      独立事务里跑（atomic），结束自动回滚，测试造的账不会污染其它用例/生产库。
+      之前那次 `all().delete()` 若测试跑在生产库上（缺 TEST 库隔离），会把真实
+      日报记账清空 —— 2026-11-27 就是这么丢的历史开销。
+    """
+
+    def _today_range(self):
+        return cr.Range("today", timezone.localtime().date(),
+                        timezone.localtime().date())
+
+    def test_rate_and_absolute_counts(self):
+        rng = self._today_range()
+        for ok in (True, True, False):
+            _row(kind="summary_entry", provider="agnes", ok=ok)
+        _row(kind="summary_entry", provider="deepseek", ok=True)  # 兜底账，不计入
+        _row(kind="triage", provider="agnes", ok=False)           # 别的 kind，不计入
+        r = cr.agnes_fallback_rate(rng, kind="summary_entry")
+        self.assertEqual(r["total"], 3)
+        self.assertEqual(r["failed"], 1)
+        self.assertAlmostEqual(r["rate"], 1 / 3)
+
+    def test_kind_filter_isolates(self):
+        rng = self._today_range()
+        _row(kind="summary_entry", provider="agnes", ok=True)
+        _row(kind="summary_entry", provider="agnes", ok=False)
+        _row(kind="triage", provider="agnes", ok=False)
+        r = cr.agnes_fallback_rate(rng, kind="summary_entry")
+        self.assertEqual(r["total"], 2, "只统计 summary_entry，不含 triage")
+        self.assertEqual(r["failed"], 1)
+
+    def test_no_agnes_calls_rate_none(self):
+        rng = self._today_range()
+        _row(kind="summary_entry", provider="deepseek", ok=True)
+        r = cr.agnes_fallback_rate(rng, kind="summary_entry")
+        self.assertEqual(r["total"], 0)
+        self.assertIsNone(r["rate"], "没有 agnes 调用 → rate=None，头部据此不展示")
+
+    def test_deepseek_only_is_not_agnes(self):
+        # provider 严格匹配 "agnes"，deepseek 兜底账不该被当成 agnes 失败
+        rng = self._today_range()
+        _row(kind="summary_entry", provider="deepseek", ok=False)
+        r = cr.agnes_fallback_rate(rng, kind="summary_entry")
+        self.assertEqual(r["total"], 0)
+

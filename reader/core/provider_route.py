@@ -21,9 +21,13 @@ from core import settingkit as sk
 #   短板只是 429/偶发漏返回 —— 由 chat_recorded_with_fallback 整单降级 ds 兜住，
 #   且 fail_open 只在 agnes 与 ds 双双失败时才发生。详见
 #   docs/design/bench_triage_report.md（不入库）。★ 票数保持 3、不搞票数补偿。
+# summary_s3：单篇摘要（100–200 字压缩）。输出有硬上限、短上下文（单篇 ≤ 3000 字，
+#   超长再分片仍是逐片短上下文）、判断型（压缩比判断更机械），错误成本低（日报还有
+#   S2/S1/S0 兜底 + 失败退回截断原文）。走 agnes 降本，ds 兜底（详见 provider_route 的
+#   fallback）。★ 但 S2/S1/S0 仍留在 summary 黑名单：长上下文合并型/全局判断型。
 # ★ 零 LLM 的 wiki_relate（确定式 token 相似度）和长上下文的 wiki 编译/对话都不在内。
 # 将来放行新任务时往这里加一项即可，但必须先确认它不在下面的复杂任务集合里。
-AGNES_TASKS = frozenset({"translate", "wiki_related", "triage"})
+AGNES_TASKS = frozenset({"translate", "wiki_related", "triage", "summary_s3"})
 
 # 永不走 agnes 的任务（长上下文 / 判断型且不可逆 / 交互路径）。
 # ★ 这是程序闸门，不只是注释承诺：即使有人误把任务名加进 AGNES_TASKS，
@@ -44,6 +48,9 @@ AGNES_CALL_PARAMS = {
     "translate": {"retries": 2, "timeout": 30},
     "triage": {"retries": 2, "timeout": 30},
     "wiki_related": {"retries": 2, "timeout": 15},
+    # summary_s3：后台预热（平时分散做），慢点无害，同档 2×30s 快降级。
+    #   兜底那次仍走 citeguard 的 2×180s（deepseek），不跟着缩短 —— 与 translate 同理。
+    "summary_s3": {"retries": 2, "timeout": 30},
 }
 
 
