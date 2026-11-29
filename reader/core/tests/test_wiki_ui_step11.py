@@ -324,3 +324,77 @@ class TestApprovalDiscard(UiBase):
         self.assertEqual(resp.status_code, 200)
         self.assertIn(GUARD_WORD, plain(resp.content.decode()))
         self.assertTrue((wstore.root() / ".drafts" / "one.md").exists())
+
+
+class TestHomeSkipsCandidateGroups(UiBase):
+    """2026-11-28：`/wiki` 首屏不再为**不显示**的候选分组付外部取数。
+
+    背景（实测）：首屏冷启动 13 秒里 11.7 秒是 173 次串行 Miniflux
+    `GET /v1/entries/{id}` —— 一部分来自 `inventory()` 里没人读的 title，
+    一部分来自 `cand_groups` / `processed_groups` 的标题与跳转链接，而这两组
+    上下文只有 `candidates.html` 读。修法是「不渲染就别算」。
+
+    ★ 判据用**外部取数次数**而不是耗时：耗时随机器漂，取数次数该是 0 就是 0。
+    """
+
+    def test_home_makes_zero_title_and_url_lookups(self):
+        mk_cand(sid="9101")
+        calls = []
+
+        def rec(*a, **k):
+            calls.append(a)
+            return "T" if len(a) == 2 else None
+
+        with patch("core.ingest.title_of", side_effect=rec), \
+                patch("core.sourceblock.source_url", side_effect=rec):
+            resp = self.client.get(reverse("wiki_index"))
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(calls, [], "首页不该再为候选分组取标题/跳转链接")
+
+    def test_fragment_is_thin_too(self):
+        """`_body` 片段是同一份模板，同样不该付这笔钱。
+
+        为什么单独钉：`_fragment` 有 14 个调用点（审批 / 退稿 / 整批入库 /
+        编辑保存 / 提炼 / 编译……），以前每一个都把 173 次外部取数重跑一遍 ——
+        「批完之后页面要等十几秒」就是这么来的。
+        """
+        from apps.wiki import views
+
+        mk_cand(sid="9102")
+        calls = []
+
+        def rec(*a, **k):
+            calls.append(a)
+            return "T" if len(a) == 2 else None
+
+        with patch("core.ingest.title_of", side_effect=rec), \
+                patch("core.sourceblock.source_url", side_effect=rec):
+            resp = views._fragment(RequestFactory().get("/wiki"))
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(calls, [], "片段渲染不该再为候选分组取标题/跳转链接")
+
+    def test_candidates_page_still_builds_groups(self):
+        mk_cand(sid="9103", claim="这条要出现在候选页")
+        with patch("core.ingest.title_of", return_value="某篇文章") as t, \
+                patch("core.sourceblock.source_url", return_value="/?sel=x"):
+            resp = self.client.get(reverse("wiki_candidates"))
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(t.called, "候选页仍必须取标题")
+        self.assertIn("某篇文章", resp.content.decode())
+
+    def test_only_candidates_template_reads_groups(self):
+        """源码形状守卫：谁往 `_body` / `index` 里加候选分组，这条先红。
+
+        红了不代表不能加，代表那个视图必须传 `with_candidates=True`
+        （`apps/wiki/views._ctx` 的 docstring 讲了为什么默认关）。
+        """
+        import pathlib
+        tdir = pathlib.Path(__file__).resolve().parents[2] / "templates" / "wiki"
+        hits = sorted(
+            p.name for p in tdir.glob("*.html")
+            if "cand_groups" in p.read_text(encoding="utf-8")
+            or "processed_groups" in p.read_text(encoding="utf-8"))
+        self.assertEqual(
+            hits, ["candidates.html"],
+            "候选分组只有 candidates.html 该读；别的模板要用，"
+            "就得让对应视图传 with_candidates=True —— 否则是白打 N 次 Miniflux")

@@ -338,7 +338,7 @@ def _resolve_source(source_type: str, source_id: str) -> tuple:
 
 
 # ------------------------------------------------------------------ 收件箱（零 LLM）
-def inventory(limit=None) -> list:
+def inventory(limit=None, with_title: bool = True) -> list:
     """哪些来源「有我的字」、提炼到什么程度。**零 LLM，纯查库 + 读台账。**
 
     ★ 为什么不让人自己去文章里点「提炼」：命题是「不靠手动记得点按钮」。
@@ -347,6 +347,17 @@ def inventory(limit=None) -> list:
 
     返回 [{source_type, source_id, title, words_chars, n_items, last_at,
            state: new|changed|done, n_candidates, n_pending}]
+
+    ★★ `with_title=False` = 不要标题（2026-11-28，`/wiki` 首屏 12 秒的元凶）：
+      `title` 是这里**唯一**要打外部接口的字段 —— `title_of()` 落 `sourceblock.load()`
+      → Miniflux `GET /v1/entries/{id}`，而且拉的是**整篇正文**（没有"只取标题"的
+      接口），一条 ~65ms、串行。真实库 91 个来源 = 6.7 秒。
+      而**生产代码里没有一处读这个字段**：两个调用方（`apps/wiki/views._ctx` 数
+      `new/changed` 条数、`extract_then_compile` 挑 `state`）都只认 `state`；
+      `extract_then_compile` 报「跳过了谁」时确实要标题，所以它保持默认 True。
+      ⇒ 只为计数 / 只挑 state 的调用方一律显式 `with_title=False`；
+        `title` 此时给空串（不是 None：模板与字符串拼接都当空串用）。
+      ★ 判据：`title` 要进**人眼看得到的地方**才取，取不到的降级不值得花 65ms。
     state（判定用**内容指纹**，不用字数 —— 理由见 words_sig）：
       done    = 提炼过，且信号一字未变（信号 = 我的原话 + 我划出的原文，见 signal_texts）
       changed = 提炼过，之后我又敲/改了字，或又划了新的一段
@@ -441,7 +452,7 @@ def inventory(limit=None) -> list:
         b["n_pending"] = IngestCandidate.objects.filter(
             source_type=b["source_type"], source_id=b["source_id"],
             status="pending").count()
-        b["title"] = title_of(b["source_type"], b["source_id"])
+        b["title"] = title_of(b["source_type"], b["source_id"]) if with_title else ""
         rows.append(b)
 
     # ★ 2026-11-02 修复：台账里有但 buckets 里没有的来源（force 提炼的无信号文章）
@@ -464,7 +475,7 @@ def inventory(limit=None) -> list:
                 source_type=st, source_id=sid).count(),
             "n_pending": IngestCandidate.objects.filter(
                 source_type=st, source_id=sid, status="pending").count(),
-            "title": title_of(st, sid),
+            "title": title_of(st, sid) if with_title else "",
         })
 
     # 排序：先「该动手」的（new/changed），再按最后活动时间倒序
@@ -480,9 +491,13 @@ def title_of(source_type: str, source_id: str) -> str:
     """来源标题。★ 取不到不报错，退回 `type:id` —— 收件箱是「导航」，
     因为一个条目被删就整块消失会更糟（那样人会以为是这里坏了）。
 
-    ★ 缓存：`inventory()` 在**每次** /wiki 页面加载时都跑（零 LLM，但取标题要
-      问 Miniflux）。不加缓存等于每开一次知识库就打 N 次外部接口；标题变了最多
-      显示旧名字，刷新/重启即恢复 —— 这是「便宜且错得轻」的一侧。
+    ★ 缓存：取一次标题 = 一次 Miniflux `GET /v1/entries/{id}`（整篇正文，~65ms）。
+      不加缓存就是「开一次候选页打 N 次外部接口」；标题变了最多显示旧名字，
+      刷新/重启即恢复 —— 这是「便宜且错得轻」的一侧。
+    ★★ 2026-11-28：别指望这条缓存兜住 /wiki 首屏 —— 它是**进程内**的
+      （`maxsize=256`），runserver 热重载就清空；真实库首屏曾因此稳定慢在 12 秒。
+      真正的修法是「不渲染就别算」：`inventory(with_title=False)` 与
+      `views._ctx(with_candidates=False)`，两处 docstring 讲了判据。
     """
     try:
         blk = sourceblock.load(source_type, source_id)

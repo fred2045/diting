@@ -112,10 +112,20 @@ def _group_pages(pages) -> list:
 
 
 def _ctx(request, flash: str = "", err: str = "",
-         ingest_msg: str = "", ingest_ok: bool = True, ingest_key: str = "") -> dict:
+         ingest_msg: str = "", ingest_ok: bool = True, ingest_key: str = "",
+         *, with_candidates: bool = False) -> dict:
     """整页与片段**共用**的上下文。
 
     ★ 必须共用：两套上下文一定会漂，典型症状是「批完之后上面数字变了、下面列表没变」。
+    ★★ `with_candidates`（2026-11-28）：**只有 `/wiki/candidates` 要候选分组**。
+      默认 False = 不算 —— 因为算它要打外部接口：每组 `source_url()` 落
+      `sourceblock._entry_feed_id()` → Miniflux `GET /v1/entries/{id}`（整篇正文，
+      一条 ~65ms、串行）。真实库 82 组 = 5 秒，而 `index.html` / `_body.html`
+      里**一个字节都没引用** `cand_groups` / `processed_groups`。
+      ⇒ 这是「不渲染就别算」，不是「两套上下文」：键仍在这份 dict 里（给空表），
+        取值口径也仍只有这一处，漂不掉。
+      ★ 判据：谁要往首页/片段模板里加候选分组，就得同时把这个开关打开 ——
+        否则页面会静默空着（`{% for %}` 走 `{% empty %}`，是**看得见**的空态文案）。
     ★ 预览在服务端渲（`mdrender` 先 escape 再套标签）：草稿正文来自模型，也可能来自
       我手写，一律当不可信文本 —— 不引前端 markdown 库，就没有 XSS 面。
     ★ `ingest_*` 三个参数是「提炼之后那句话」：和写动作的 err/flash 分开报，
@@ -165,47 +175,58 @@ def _ctx(request, flash: str = "", err: str = "",
 
     # ★ 先按来源聚合再排，而不是「相邻就归一组」：同一个来源可能在不同时间提炼过
     #   两次，两组候选之间夹着别人的，用「相邻判断」会把一篇的候选拆成两块。
-    cand_groups, by_key = [], {}
-    for c in ingest.list_candidates(status="pending", limit=None):
-        k = (c.source_type, c.source_id)
-        g = by_key.get(k)
-        if g is None:
-            g = by_key[k] = {"source_type": c.source_type, "source_id": c.source_id,
-                             "title": ingest.title_of(c.source_type, c.source_id),
-                             # ★ 键名不叫 items：DTL 里 `g.items` 先命名字典键，
-                             #   但这个名字离 dict.items 太近，改模板的人一伸手就掉坑。
-                             "cands": []}
-            cand_groups.append(g)
-        g["cands"].append(c)
-    # ★ 来源跳转链接单一来源在 core.sourceblock.source_url，这里只取一次挂到组上
-    #   （组内每条候选共用同一来源，不必每行都算一遍 URL）。
-    #   `ai_url` 是带 ?ai=1 的变体：跳过去落地自动弹对话浮窗（「继续对话」）。
-    for g in cand_groups:
-        g["source_url"] = sourceblock.source_url(g["source_type"], g["source_id"])
-        g["ai_url"] = sourceblock.source_url(g["source_type"], g["source_id"], ai=True)
+    # ★★ 整块受 `with_candidates` 管：每组要一次 `title_of` + 两次 `source_url`
+    #   （后者落 Miniflux 单条取数），而只有 candidates.html 读这两组 —— 理由见
+    #   函数 docstring。默认不算，首页与 _body 片段因此不再为不显示的卡片付接口钱。
+    cand_groups = []
+    if with_candidates:
+        by_key = {}
+        for c in ingest.list_candidates(status="pending", limit=None):
+            k = (c.source_type, c.source_id)
+            g = by_key.get(k)
+            if g is None:
+                g = by_key[k] = {"source_type": c.source_type, "source_id": c.source_id,
+                                 "title": ingest.title_of(c.source_type, c.source_id),
+                                 # ★ 键名不叫 items：DTL 里 `g.items` 先命名字典键，
+                                 #   但这个名字离 dict.items 太近，改模板的人一伸手就掉坑。
+                                 "cands": []}
+                cand_groups.append(g)
+            g["cands"].append(c)
+        # ★ 来源跳转链接单一来源在 core.sourceblock.source_url，这里只取一次挂到组上
+        #   （组内每条候选共用同一来源，不必每行都算一遍 URL）。
+        #   `ai_url` 是带 ?ai=1 的变体：跳过去落地自动弹对话浮窗（「继续对话」）。
+        for g in cand_groups:
+            g["source_url"] = sourceblock.source_url(g["source_type"], g["source_id"])
+            g["ai_url"] = sourceblock.source_url(g["source_type"], g["source_id"],
+                                                 ai=True)
 
     # ★ 「还有多少新痕迹」必须数**全量**（2026-11-09）：原来这里是
     #   `ingest.inventory()`（默认 limit=30）再数行数，来源一超过 30 —— 清零重来
     #   后真实库 33 个 —— 面板就少报成「30 处新痕迹」，而且**没有任何提示**说被截了。
     #   第十一步首页拆薄后收件箱表格已下线，这里不再传行、只留一个计数，
     #   `limit` 的职责（画几行）也就没用了。
-    ingest_all = ingest.inventory(limit=None)
+    # ★★ `with_title=False`（2026-11-28）：这里只数 `new/changed` 的条数，标题一个
+    #   字都不显示 —— 而取标题要串行打 N 次 Miniflux 单条接口（整篇正文，一条 65ms，
+    #   真实库 91 个来源 = 6.7 秒）。判据与理由写在 `ingest.inventory` 的 docstring。
+    ingest_all = ingest.inventory(limit=None, with_title=False)
 
     # ★ 已处理的候选（采纳/丢弃）也要能翻出来看、能改判 —— 丢弃不是删除，
     #   是「这次先不沉淀」，人可能过两天想反悔。折叠在待审下面，不抢主流程。
-    processed_groups, pby_key = [], {}
-    for c in ingest.list_candidates(status="accepted", limit=None) + \
-            ingest.list_candidates(status="discarded", limit=None):
-        k = (c.source_type, c.source_id)
-        g = pby_key.get(k)
-        if g is None:
-            g = pby_key[k] = {"source_type": c.source_type, "source_id": c.source_id,
-                              "title": ingest.title_of(c.source_type, c.source_id),
-                              "cands": []}
-            processed_groups.append(g)
-        g["cands"].append(c)
-    for g in processed_groups:
-        g["source_url"] = sourceblock.source_url(g["source_type"], g["source_id"])
+    processed_groups = []
+    if with_candidates:
+        pby_key = {}
+        for c in ingest.list_candidates(status="accepted", limit=None) + \
+                ingest.list_candidates(status="discarded", limit=None):
+            k = (c.source_type, c.source_id)
+            g = pby_key.get(k)
+            if g is None:
+                g = pby_key[k] = {"source_type": c.source_type, "source_id": c.source_id,
+                                  "title": ingest.title_of(c.source_type, c.source_id),
+                                  "cands": []}
+                processed_groups.append(g)
+            g["cands"].append(c)
+        for g in processed_groups:
+            g["source_url"] = sourceblock.source_url(g["source_type"], g["source_id"])
 
     relink = wstore.relink_ask()
 
@@ -268,8 +289,12 @@ def candidates(request):
     ★ 2026-11-09 起**纯查询**：丢弃/改判按钮也去掉了 —— 提炼后马上编译，
       已进草稿/页的候选丢弃必被 set_status 守卫禁用，按钮恒灰 = 没有按钮。
       裁决在审批浮层；历史丢弃项改判回待审在首页回看区。
+    ★★ `with_candidates=True` 是**本页专属**（2026-11-28）：`cand_groups` /
+      `processed_groups` 只有 `candidates.html` 读，而算它们要给每个来源打一次
+      Miniflux 单条取数（标题 + feed_id）。首页与 `_body` 片段因此默认不算 ——
+      详见 `_ctx` 的 docstring。**这一页是唯一要打开这个开关的地方。**
     """
-    ctx = _ctx(request)
+    ctx = _ctx(request, with_candidates=True)
     ctx["page_msg"] = (request.GET.get("msg") or "").strip()
     ctx["page_bad"] = request.GET.get("bad") == "1"
     return render(request, "wiki/candidates.html", ctx)
@@ -286,8 +311,10 @@ def tags(request):
     ★ **不做就地归并**：合并要一次改多页、还得过 `_validate_draft`，那是另一条
       写通路（与审批页单页改标签不同量级）。本页只回答「现在长什么样」，
       写动作仍走唯一的审批通路 —— 少一个写口就少一条能绕过的路。
-    ★ 不复用 `_ctx()`：那边要跑 inventory / 候选分组 / 断链清单，全是为首页待办
-      服务的；总览页只要词表和页标题。`/wiki` 首屏已 5.4 秒，不该再背一份。
+    ★ 不复用 `_ctx()`：那边要跑 inventory / 断链清单，全是为首页待办
+      服务的；总览页只要词表和页标题。`/wiki` 首屏光这两样就 0.3 秒
+      （2026-11-28 实测；它此前还背着 173 次 Miniflux 取数，见 `_ctx` 的
+      `with_candidates`），不该再背一份。
     """
     pages = wstore.pages()
     rows = wstore.tag_counts(pages)
