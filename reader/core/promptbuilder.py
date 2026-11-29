@@ -244,16 +244,38 @@ def build(feed_id: int, category_id: int = None, feed_title: str = "", force: bo
     digest = promptspec.source_hash(spec)
     active = (TriagePrompt.objects.filter(feed_id=feed_id, status="active")
               .order_by("-version").first())
+
+    # ★ 读到空 ≠ 画像为空（2026-11-27 补的守卫）：文件缺失 / 瞬时 IO 失败时
+    #   `read_profile()` 会把指纹算成空哈希，于是「画像变了」成立 → 从零重写，
+    #   产出一份**没有画像**的 prompt 顶掉 active；下轮读成功又变一次，再重写一次。
+    #   两次白烧钱还是小事，中间那段时间的分级完全没有读者依据才是真损失。
+    #   有 active 就一律不动它 —— 旧 prompt 至少还是按真实画像写的。
+    #   `force=True`（手工「重建」按钮）也不放行：拿空画像重建同样只产出废版。
+    if active and not spec.get("profile_ok", True):
+        log.error("feed %s：本轮没读到读者画像（指纹被迫算成空哈希 %s），"
+                  "沿用 active v%s 不重建 —— 先处理上面那条「兴趣画像」ERROR",
+                  feed_id, spec.get("profile_hash") or promptspec.EMPTY_HASH,
+                  active.version)
+        return active, spec
+
     if active and active.source_hash == digest and not force:
         return active, spec
 
     # ★ 画像换了 ⇒ 不能在「上一版」基础上改进：上一版正是按旧画像写的，
     #   带着它改会让旧画像的判据以"沿用"的方式活下来（2026-10-15 兼职社区泄漏的成因之一）。
-    profile_changed = bool(active) and (
-        (active.spec_json or {}).get("profile_hash") != spec.get("profile_hash"))
+    prev_hash = (active.spec_json or {}).get("profile_hash") if active else ""
+    profile_changed = bool(active) and prev_hash != spec.get("profile_hash")
     prev_text = "" if profile_changed else (active.prompt_text if active else "")
     if profile_changed:
-        log.info("feed %s：读者画像已变更，本次 prompt 从零重写（不继承上一版）", feed_id)
+        # ★ 这里报的是「与 active 那一版不一致」，不是「刚刚被人改了」——
+        #   画像改完到本源下次重建之间可能隔几周（2026-11-27：11-23 改的，
+        #   feed 27 到 11-27 才发现）。所以带出两端指纹 + 文件 mtime，
+        #   一眼能看出是历史积压而不是刚刚动过。
+        log.info("feed %s：读者画像与 active v%s 不一致（%s@%s → %s@%s），"
+                 "本次 prompt 从零重写（不继承上一版）",
+                 feed_id, active.version,
+                 prev_hash or "无", (active.spec_json or {}).get("profile_mtime") or "无记录",
+                 spec.get("profile_hash"), spec.get("profile_mtime") or "无记录")
     note = promptspec.change_note(active.spec_json if active else None, spec)
 
     # ★ 每次生成调用都由 chat_recorded 单独落账（旧实现把两次校验重试记成一行、

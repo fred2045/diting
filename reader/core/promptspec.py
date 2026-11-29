@@ -21,6 +21,7 @@
 import hashlib
 import logging
 import re
+from datetime import datetime
 
 from django.conf import settings
 
@@ -90,22 +91,46 @@ RULE_TEMPLATE = """===== 读者画像 =====
 
 
 # ------------------------------------------------------------------ 画像
-def profile_text() -> str:
+#: 空文本的指纹 —— 「读到空」的指纹长这样，用来区分「没读到」和「文件就是空的」。
+EMPTY_HASH = hashlib.sha256(b"").hexdigest()[:16]
+
+
+def read_profile() -> tuple:
+    """读画像 → (文本, mtime, 错误)。错误非空 = **没读到**（缺失 / IO 失败）。
+
+    ★ 「读到空」必须与「文件里就是空的」分开：前者是路径错 / 瞬时 IO 失败，
+      后者是用户有意清空。两者挤成同一个空串时，`prompt_hash` 会算出同一个
+      空指纹，分级链路就会判定"画像变了"、拿一份没有画像的 prompt 顶掉 active，
+      等下轮读成功再重建一次 —— 白烧两轮，中间那段时间分级完全没有读者依据。
+      故这里把 err 一并带出去（`promptbuilder.build` 的守卫靠它区分）。
+    """
     p = settings.PROJECT_ROOT / "Meta" / "interest-profile.md"
     try:
-        return p.read_text(encoding="utf-8").strip()
+        text = p.read_text(encoding="utf-8").strip()
+        # stat 放在读之后：报出来的 mtime 至少不早于刚读到的内容
+        st = p.stat()
     except FileNotFoundError:
         # 真缺文件：这是要人处理的事，报 ERROR 而非 WARNING，避免淹没在噪音里。
         log.error("兴趣画像文件不存在：%s", p)
-        return ""
+        return "", "", "缺失"
     except OSError as exc:
         # 文件在、但读失败（并发瞬时 IO 失败等）：只 WARNING，且别谎称「缺失」。
         log.warning("兴趣画像读取失败（%s）：%s", exc, p)
-        return ""
+        return "", "", f"读取失败：{exc}"
+    return text, datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M:%S"), ""
+
+
+def profile_text() -> str:
+    return read_profile()[0]
+
+
+def hash16(text: str) -> str:
+    """文本指纹前 16 位（画像 / 配置共用同一口径）。"""
+    return hashlib.sha256(text.encode()).hexdigest()[:16]
 
 
 def profile_hash() -> str:
-    return hashlib.sha256(profile_text().encode()).hexdigest()[:16]
+    return hash16(read_profile()[0])
 
 
 # ------------------------------------------------------------------ 本体
@@ -173,14 +198,15 @@ _LINT_LEVEL_RULE = re.compile(r"\*{0,2}L([0-3])\*{0,2}\s*[:：=]\s*([^\n]{6,})")
 _LINT_LEVEL_TABLE = re.compile(r"^\s*\|[^\n]*\*{0,2}L[0-3]\*{0,2}[^\n]*\|", re.M)
 
 
-def profile_lint() -> list:
+def profile_lint(text: str = None) -> list:
     """检查画像是否越界写了「级别判据」。
 
     ★ 画像被拼进**每一个**源的 prompt，写在这里的判据就等于全局判据
     （2026-10-15 事故：画像里的投资 L2/L3 判据泄漏进了兼职社区的分级 prompt）。
     返回警示文案列表；空 = 干净。
+    `text` 只给 build_spec 这类「手上已有画像正文」的调用方省一次读盘。
     """
-    t = profile_text()
+    t = profile_text() if text is None else text
     warns = []
     for m in _LINT_LEVEL_RULE.finditer(t):
         warns.append(f"疑似在某级上直接写了判据：L{m.group(1)} → {m.group(2).strip()[:36]}")
@@ -228,7 +254,11 @@ def build_spec(feed_id: int, category_id: int = None, feed_title: str = "") -> d
     cat = CategoryTriageConfig.objects.filter(category_id=category_id).first()
     feed = FeedTriageConfig.objects.filter(feed_id=feed_id).first()
 
-    for w in profile_lint():
+    # ★ 一次读取喂三处（指纹 / mtime / 是否读到），避免同一请求里读三遍文件 ——
+    #   也避免「指纹读失败、mtime 读成功」这种自相矛盾的快照。
+    prof_text, prof_mtime, prof_err = read_profile()
+
+    for w in profile_lint(prof_text):
         log.warning("画像越界（interest-profile.md）：%s", w)
 
     spec = {
@@ -236,7 +266,11 @@ def build_spec(feed_id: int, category_id: int = None, feed_title: str = "") -> d
         "category_id": category_id,
         "feed_title": feed_title,
         "template_version": TEMPLATE_VERSION,
-        "profile_hash": profile_hash(),
+        "profile_hash": hash16(prof_text),
+        # ★ 画像的 mtime 与「是否读到」只做审计 / 守卫，**不参与 source_hash**：
+        #   只是 touch 一下文件不该触发全量重建。
+        "profile_mtime": prof_mtime,
+        "profile_ok": not prof_err,
         # ★ 本源备注不是判据，单独一段注入；不参与 has_any（只有备注、没判据时依然不调 LLM）
         "note": ((feed.note or "").strip() if feed else ""),
     }
@@ -294,6 +328,12 @@ def change_note(old: dict, new: dict) -> str:
     notes = []
     if old.get("default_level") != new.get("default_level"):
         notes.append(f"default: L{old.get('default_level')} → L{new.get('default_level')}")
+    if old.get("profile_hash") != new.get("profile_hash"):
+        # ★ 画像变了 = 这次是「从零重写」，但判据段往往一字未动。不单独记一条，
+        #   版本表上就只剩「无实质变化」，而实际是整版 prompt 换了
+        #   （2026-11-27 查 feed 27 时就被这条误导过）。
+        notes.append(f"画像: {old.get('profile_hash') or '无'} → "
+                     f"{new.get('profile_hash') or '无'}")
     if (old.get("note") or "") != (new.get("note") or ""):
         notes.append(f"本源备注: «{(old.get('note') or '')[:20]}» → «{(new.get('note') or '')[:20]}»")
     for i in range(4):
