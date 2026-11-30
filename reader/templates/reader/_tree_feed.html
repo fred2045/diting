@@ -1,12 +1,9 @@
 {% load reader_tags %}{% comment %}树上的一行 feed。★ 分类根下的裸 feed 与分组内的 feed 共用这一段，
-避免两处样式漂移。`data-feed` / `data-group` 给右键菜单用（0 = 未分组），
-`data-ord` = 本行所在那一层有没有手动排过序（`treeorder.apply` 给的），
-只有排过才在右键菜单里给「恢复默认顺序」—— 没排过给这一项就是个假动作。
+避免两处样式漂移。`data-feed` / `data-group` 给拖动与右键菜单用（0 = 未分组）。
 ✖ 别在这里写多行 `{# #}` —— Django 的 `{# #}` 只吃单行，多行会原样渲染到页面上。{% endcomment %}
 <li class="node feed {% if f.unread %}has-unread{% endif %} {% if f.disabled %}is-paused{% endif %} {% if sel_kind == 'feed' and sel_id == f.id %}active{% endif %}"
     draggable="true"
     data-feed="{{ f.id }}" data-group="{{ f.group_id }}" data-cat="{{ cat.id }}"
-    data-ord="{% if f.layer_ordered %}1{% else %}0{% endif %}"
     data-cfg="{% if f.has_cfg %}1{% else %}0{% endif %}"
     data-disabled="{% if f.disabled %}1{% else %}0{% endif %}"
     data-translate="{% if f.translate %}1{% else %}0{% endif %}">

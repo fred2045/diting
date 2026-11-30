@@ -136,17 +136,6 @@
   }, true);
 
   /* ---------------- 右键菜单 ---------------- */
-  /* 同一分类下的所有分组（给 feed 的「移入分组」用）。
-     ★ 右键「移入分组」只在**同分类内**移动（跨分类的入口是拖动）。 */
-  function siblingGroups(node) {
-    var cat = node.closest(".node.cat");
-    if (!cat) return [];
-    return Array.prototype.slice.call(cat.querySelectorAll(".node.group")).map(function (g) {
-      var a = g.querySelector("a");
-      return { id: g.getAttribute("data-group"), title: a ? a.textContent.trim() : "" };
-    });
-  }
-
   /* 手动顺序属于"这一层"，所以每一行的菜单只撤销**它自己那一层**。
      这一层没被拖过（`data-ord="0"`，由 treeorder.apply 按库里有没有行给）就什么都不加
      —— 点了没反应的菜单项是噪音，不是功能。 */
@@ -184,8 +173,8 @@
           { label: "删除分组（源回到分类下）", act: "grp-delete",
             group: node.getAttribute("data-group"), title: ga ? ga.textContent.trim() : "" }
         ];
-        /* ★ 目录行撤销的是**目录之间**这一层（拖动目录行排出来的）；组内 feed 的顺序
-           要到那一组里的 feed 行上恢复 —— 两层各撤各的，一个菜单项只管一层。 */
+        /* ★ 目录行撤销的是**目录之间**这一层（拖动目录行排出来的）。
+           组内 feed 的顺序只能靠拖动调整 —— feed 层已不给撤销入口。 */
         pushOrderReset(gitems, node, "目录");
         return gitems;
       }
@@ -200,8 +189,8 @@
         items.push({ label: "添加 feed…", act: "feed-add",
                      cat: node.getAttribute("data-cat"), group: "" });
         items.push({ label: "新建分组…", act: "grp-create", cat: node.getAttribute("data-cat") });
-        /* ★ 只管「分类之间」这一层。这一层下面的「目录之间」「本分类的 feed」
-           到目录行 / feed 行上各自撤销 —— 一个菜单项管一层，才不会撤错。 */
+        /* ★ 只管「分类之间」这一层；「目录之间」到目录行上撤销 ——
+           一个菜单项管一层，才不会撤错。 */
         pushOrderReset(items, node, "分类");
         if (empty) {
           /* ★ 空分类没有源可刷，不显示「立即刷新」；改给「移除」。 */
@@ -223,7 +212,7 @@
         items.push({ label: "查看 prompt", act: "prompt", scope: scope });
       }
 
-      /* feed 级菜单的 id：下面多个动作（暂停/分组/重命名）都要用。
+      /* feed 级菜单的 id：下面多个动作（暂停/重命名/删除）都要用。
          ★ 必须在构造菜单项**之前**赋值 —— 之前漏传 feed 导致暂停/恢复报「缺 feed_id」。 */
       var feedId = scope.split(":")[1];
 
@@ -246,21 +235,9 @@
       items.push({ label: trOn ? "关闭标题翻译" : "开启标题翻译",
                    act: trOn ? "tr-off" : "tr-on", scope: scope });
 
-      /* ---- 分组移动（右键与拖动同一条路）---- */
-      var raw = node.getAttribute("data-group") || "";
-      var cur = raw === "0" ? "" : raw;            // data-group="0" = 未分组
-      var groups = siblingGroups(node);
-      groups.forEach(function (g) {
-        if (String(g.id) !== cur) {
-          items.push({ label: "→ 移入「" + g.title + "」", act: "grp-move",
-                       feed: feedId, group: g.id });
-        }
-      });
-      if (cur) items.push({ label: "→ 移出分组", act: "grp-move", feed: feedId, group: "" });
-      // 分类下没有分组时**什么都不加**：空提示只是噪音，建组入口本来就该在分类行。
-
-      /* 撤销拖动重排 —— 撤的是**这一行所在那一层**（组内 or 分类根），标签跟着走。 */
-      pushOrderReset(items, node, cur ? "本组内 feed" : "本分类 feed");
+      /* ★ 换分组 / 组内排序都只走拖动（2026-11-30 用户拍板）：右键不再给
+         「移入 / 移出分组」和 feed 层的「恢复默认顺序」—— 拖动已经是同一条
+         路，重复入口只是让菜单变长。 */
 
       /* ---- feed 自身的编辑（写 Miniflux）----
          ★ 重命名放最后、删除放倒数第二：改名是常用动作但排在危险项之后不显眼，
@@ -639,15 +616,9 @@
         if (!r.ok) { window.toast("删除失败：" + (r.error || "未知错误"), 6000); return; }
         location.reload();
       });
-    } else if (item.act === "grp-move") {
-      postForm("/groups/move", { feed_id: item.feed, group_id: item.group })
-        .then(function (r) {
-          if (!r.ok) { window.toast("移动失败：" + (r.error || "未知错误"), 6000); return; }
-          window.toast(r.detail || "已移动", 2000);
-          location.reload();
-        });
 
     /* ---------------- 拖动重排：撤销整层的手动顺序 ----------------
+       ★ 只用于分类层 / 目录层（feed 层的撤销入口已随右键精简撤掉）。
        ★ 默认顺序是后端算的（名称 / 创建序 / 未读优先），前端无从推断，
          所以这里必须 reload 才能看到复原后的顺序；成功不 reload 就成了
          "点了没反应"。拖动本身不需要 reload（DOM 已经是新顺序）。 */

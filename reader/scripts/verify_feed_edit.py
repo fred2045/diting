@@ -308,7 +308,7 @@ check(
 )
 
 print("\n== E. 前端菜单与交互 ==")
-_i = JS.index('"→ 移出分组"') if '"→ 移出分组"' in JS else JS.index("分类下没有分组时")
+_i = JS.index("var fa = node.querySelector")
 _feed_menu_tail = JS[_i : JS.index("return items;", _i)]
 check("feed 菜单有「重命名」", "重命名" in _feed_menu_tail, _feed_menu_tail[-300:])
 check("feed 菜单有「删除 feed」", "删除 feed" in _feed_menu_tail)

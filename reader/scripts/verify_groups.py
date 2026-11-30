@@ -139,8 +139,10 @@ check("多源视图在列表底部标注口径", "多源归并口径" in ROWS_HT
 check("CSS 有分组行样式且缩进小于分类级",
       ".node.group > .node-row > a" in CSS and ".children.grp { padding-left: 10px; }" in CSS)
 
-check("JS 有建组 / 改名 / 删组 / 移入四个动作",
-      all(k in JS for k in ('"grp-create"', '"grp-rename"', '"grp-delete"', '"grp-move"')))
+check("JS 有建组 / 改名 / 删组三个动作",
+      all(k in JS for k in ('"grp-create"', '"grp-rename"', '"grp-delete"')))
+check("★ feed 右键不再给「移入 / 移出分组」（拖动是唯一入口）",
+      '"grp-move"' not in JS and "→ 移出分组" not in JS)
 # ★ 取**整个分组菜单分支**（到下一语句为止），不按固定字符数切片 ——
 #   旧写法钉死 420 字符窗口，菜单加了「立即刷新本组 / 添加 feed」两项后
 #   grp-rename 被推出窗口，断言假红（行为其实没变）。
@@ -167,12 +169,12 @@ _li_grp = TREE_BODY.split('<li class="node group')[1].split(">")[0]
 check("★ 分类行 / 目录行本身不可拖（只有 .grip 带 draggable，防误排一整层）",
       "draggable" not in _li_cat and "draggable" not in _li_grp
       and TREE_BODY.count('class="grip" draggable="true"') == 2)
-check("每层带 data-ord（排过序才给撤销项）",
+check("分类 / 目录层带 data-ord（排过序才给撤销项）",
       'data-ord="{% if cat.layer_ordered %}' in TREE_BODY
       and 'data-ord="{% if g.layer_ordered %}' in TREE_BODY
-      and 'data-ord="{% if f.layer_ordered %}' in TREE_FEED)
-check("「恢复默认顺序」三项共用一个入口，且不排就整个不出现",
-      JS.count("pushOrderReset(") == 4 and 'getAttribute("data-ord") !== "1"' in JS)
+      and "data-ord" not in TREE_FEED)
+check("「恢复默认顺序」两项共用一个入口，且不排就整个不出现",
+      JS.count("pushOrderReset(") == 3 and 'getAttribute("data-ord") !== "1"' in JS)
 check("重排是「整层」送后端，不是「从第几挪到第几」",
       'layerIds(ul, kind).join(",")' in JS)
 check("★ 无分组的分类下，feed 右键不加空提示（不留 noop 占位项）",
