@@ -318,7 +318,11 @@
   };
 
   /* ★ 用 DOM 节点 + textContent 拼菜单，不用 innerHTML：
-     菜单里会出现**用户自己起的组名**，innerHTML 拼接等于把组名当 HTML 解析。 */
+     菜单里会出现**用户自己起的组名**，innerHTML 拼接等于把组名当 HTML 解析。
+     ★ 定位：默认贴鼠标右下，但先显示出来量一次真实尺寸 —— 文章在页面底部时
+       menu 高 70vh 从鼠标往下展开，大半菜单会掉到视口外看不见（用户实测）。
+       超出右/下边界就翻到鼠标左/上方，`position:fixed` + clientX/Y 同为视口坐标，
+       量到的 offsetWidth/Height 直接可比，不用加 scroll 偏移。 */
   function showCtxMenu(x, y, items) {
     var menu = document.getElementById("ctx-menu");
     if (!menu) return;
@@ -330,10 +334,20 @@
       b.textContent = it.label;
       menu.appendChild(b);
     });
-    menu.hidden = false;
-    menu.style.left = x + "px";
-    menu.style.top = y + "px";
+    menu.hidden = false;          // 必须先显示，display:none 时量不到尺寸
+    menu.style.left = "0px";      // 归零再量，避免上一次的定位影响
+    menu.style.top = "0px";
     menu._items = items;
+
+    var gap = 6;                  // 菜单与视口边缘留一点缝
+    var vw = window.innerWidth || document.documentElement.clientWidth;
+    var vh = window.innerHeight || document.documentElement.clientHeight;
+    var mw = menu.offsetWidth;
+    var mh = menu.offsetHeight;
+    var left = (x + mw + gap > vw) ? Math.max(gap, x - mw - gap) : x + gap;
+    var top = (y + mh + gap > vh) ? Math.max(gap, y - mh - gap) : y + gap;
+    menu.style.left = left + "px";
+    menu.style.top = top + "px";
   }
 
   function hideCtxMenu() {
