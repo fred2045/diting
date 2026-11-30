@@ -3,7 +3,7 @@
 三条刻意的设计选择：
 
 1. **窗口 06:00 切**：`[前一日 06:00, 当日 06:00)`，不是自然日。
-   07:30 跑，窗口结束在 06:00 —— 这样跨夜的内容归到"同一个晚上"，
+   12:00 跑，窗口结束在 06:00 —— 这样跨夜的内容归到"同一个晚上"，
    而不是被 00:00 劈成两半。
 
 2. **口径写死 published_at**：`list_entries(published_after=...)` 走服务端过滤。
@@ -104,7 +104,7 @@ def due_window_date(now=None) -> _date:
 
 
 def trigger_at(day: _date) -> datetime:
-    """该报告日的编排触发时刻（默认 07:30 本地）。"""
+    """该报告日的编排触发时刻（默认 12:00 本地）。"""
     tz = timezone.get_current_timezone()
     return timezone.make_aware(
         datetime.combine(day, dtime(sk.effective("summary_hour"),
@@ -1521,7 +1521,7 @@ def run(day: _date = None, *, catch_up: bool = False, force: bool = False,
 
     t0 = time.monotonic()
     start, end = window_for(day)
-    # ★★ 抢占用行必须互斥：`summary_daily`(07:30 cron) 与 `guard_tick`(每 30 分钟)
+    # ★★ 抢占用行必须互斥：`summary_daily`(12:00 cron) 与 `guard_tick`(每 30 分钟)
     #    是两个独立的 job，机器休眠后**会在同一次 DarkWake 里一起补跑**（实测
     #    2026-10-15 07:58）。两者都调 run(同一天) 时会各自读写同一行 SummaryRun，
     #    结果出现只在并发下才可能的状态：state=summarizing 但 finished_at 已写、

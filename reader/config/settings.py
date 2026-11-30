@@ -205,8 +205,8 @@ FAST_REFRESH_DEFAULT_MIN = int(env("FAST_REFRESH_DEFAULT_MIN", "15"))
 
 # ---------------------------------------------------------------- 周期总结（M7）
 SUMMARY_ENABLED = env("SUMMARY_ENABLED", "1") == "1"
-SUMMARY_HOUR = int(env("SUMMARY_HOUR", "7"))                  # 07:30 编排
-SUMMARY_MINUTE = int(env("SUMMARY_MINUTE", "30"))
+SUMMARY_HOUR = int(env("SUMMARY_HOUR", "12"))                 # 12:00 编排（2026-11-29 起由 07:30 后移：避开合盖/刚开盖网络不稳，见 SUMMARY_WINDOW_HOUR 注释）
+SUMMARY_MINUTE = int(env("SUMMARY_MINUTE", "0"))
 SUMMARY_WINDOW_HOUR = int(env("SUMMARY_WINDOW_HOUR", "6"))    # 窗口边界 06:00
 # ★ 补救刷新后最多等多久让 feed 变新鲜（不是"盲睡"，而是每 POLL_SEC 复检一次）。
 #   2026-10-22 实测：机器 20:27 睡到 07:54，日报 08:12 采集时仍有 36 个源停在 20:17；
@@ -229,15 +229,15 @@ SUMMARY_GUARD_MIN = int(env("SUMMARY_GUARD_MIN", "30"))       # 兜底检查间�
 SUMMARY_STALE_MIN = int(env("SUMMARY_STALE_MIN", "90"))       # 死线程残留超此挂钟年龄 → 重置（活线程永不重置，见 summary._ACTIVE_RUNS）
 
 # ---------------------------------------------------------------- 周报（M9）
-# 周报 = 过去 7 天日报的合集（不重采、不重判），每周日中午跑一次。
+# 周报 = 过去 7 天日报的合集（不重采、不重判），每周日下午跑一次（14:00，给当天日报留出落盘余量）。
 WEEKLY_ENABLED = env("WEEKLY_ENABLED", "1") == "1"
 WEEKLY_WEEKDAY = int(env("WEEKLY_WEEKDAY", "6"))             # 0=周一 … 6=周日
-WEEKLY_HOUR = int(env("WEEKLY_HOUR", "12"))
+WEEKLY_HOUR = int(env("WEEKLY_HOUR", "14"))
 WEEKLY_MINUTE = int(env("WEEKLY_MINUTE", "0"))
 # ★ 缺日报时的重试窗口（小时）：只针对**当天**日报（它还在被 guard 补跑，很可能马上出来）；
 #   缺的是历史某天 → 立即 fail，交给手动（历史日报不会自己出现）。
 WEEKLY_RETRY_HOURS = int(env("WEEKLY_RETRY_HOURS", "2"))
-# ★ 独立预算池：周日 12:00 时当天日报已花掉一部分，周报挤在总结池里会撞闸
+# ★ 独立预算池：周日 14:00 时当天日报已花掉一部分，周报挤在总结池里会撞闸
 #   （撞闸的表现是"周报没生成也没报错"）。单次实测 ≈¥0.13。
 WEEKLY_BUDGET_CNY = float(env("WEEKLY_BUDGET_CNY", "0.5"))
 WEEKLY_MAX_CALLS = int(env("WEEKLY_MAX_CALLS", "2"))

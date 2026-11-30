@@ -15,7 +15,7 @@
 ★ 生成失败的处置（2026-10-29 定的）：
   · 缺的是**历史**某天的日报 ⇒ 立即 fail + 通知（历史日报不会自己出现，交给手动）；
   · 缺的是**当天**日报 ⇒ 允许在重试窗口内再来（只是看文件在不在，零开销）——
-    07:30 失败时 guard 一直在补跑，12:00 立刻判死很可能误伤"马上就出来"。
+    07:30 失败时 guard 一直在补跑，14:00 立刻判死很可能误伤"马上就出来"。
 """
 
 from __future__ import annotations
@@ -1579,14 +1579,14 @@ def due_now(now=None) -> bool:
     if int(getattr(settings, "WEEKLY_WEEKDAY", 6)) != now.weekday():
         return False
     return (now.hour, now.minute) >= (
-        int(getattr(settings, "WEEKLY_HOUR", 12)),
+        int(getattr(settings, "WEEKLY_HOUR", 14)),
         int(getattr(settings, "WEEKLY_MINUTE", 0)),
     )
 
 
 def retry_deadline(week_end: _date):
     """当天日报还没出来时，最多等到几点（之后判 fail，不再每 30 分钟刷一遍）。"""
-    h = int(getattr(settings, "WEEKLY_HOUR", 12))
+    h = int(getattr(settings, "WEEKLY_HOUR", 14))
     m = int(getattr(settings, "WEEKLY_MINUTE", 0))
     start = timezone.make_aware(
         datetime.combine(week_end, datetime.min.time()).replace(hour=h, minute=m)

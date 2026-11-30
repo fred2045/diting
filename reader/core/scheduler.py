@@ -136,7 +136,7 @@ def _register_summary(CronTrigger):
     """周期总结（M7）：日报 + Guard + 启动补跑。
 
     三个 job 分工：
-      · daily      07:30 编排（misfire_grace_time=4h → 合盖唤醒后还能补一次）
+      · daily      12:00 编排（misfire_grace_time=4h → 合盖唤醒后还能补一次）
       · guard      每 30 分钟兜底：过点还没 done 就跑今天（catch_up=False，允许刷新）
       · catch_up   启动后 15 秒扫最近 N 天，补睡过去的那几天（历史日期跳过刷新）
     """
