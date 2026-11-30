@@ -465,12 +465,29 @@ class MinifluxDataSource(DataSource):
     def rename_feed(self, feed_id, title: str) -> dict:
         """只改标题。
 
-        ★★ 这里**刻意不提供改分类的入口**：PUT /v1/feeds 也能改 `category_id`，
-          但跨分类移动会清零 `parsing_error_count`、让历史条目整体改属、
-          并立刻切换判据继承——那是独立的一次改动，不做"顺手"。
-          所以本函数的 body 只有 `title`，调用方也拿不到传分类的口子。
+        ★★ 这里**刻意不提供改分类的入口**：跨分类移动是**独立的一步**（见
+          `move_feed_category`），不该"顺手"混在改名里。所以本函数的 body 只有
+          `title`，调用方也拿不到传分类的口子。
         """
         data = self._put(f"/v1/feeds/{int(feed_id)}", {"title": title}) or {}
+        self._invalidate()
+        return data
+
+    def move_feed_category(self, feed_id, category_id) -> dict:
+        """把 feed 改属到另一个分类（写 Miniflux 的 `category_id`）。
+
+        ★★ 调用前必读的代价（2026-11-30 放开，前端拖动前弹确认）：
+          ① Miniflux 的 `updateFeedHandler` 会 `ResetErrorCounter()` ——
+             `parsing_error_count` 被清零，正在解析失败的源会被"洗白"；
+          ② 该源**全部历史条目**整体改属新分类（entries 表没有 category 列，
+             条目跟随 feed 走）；
+          ③ 分级判据继承立刻切换（`triage.py` 按当前分类实时派生，
+             `build_spec(feed_id, category_id=...)` 取新分类的配置）。
+          本地分组归属的清理 / 同名分组迁移由调用方（`core.readergroups`）负责，
+          本方法只管真相层这一笔。
+        """
+        data = self._put(f"/v1/feeds/{int(feed_id)}",
+                         {"category_id": int(category_id)}) or {}
         self._invalidate()
         return data
 

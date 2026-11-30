@@ -302,6 +302,56 @@ def move_feed(feed_id, group_id, tree=None):
     return g
 
 
+def move_feed_category(feed_id, new_category_id, tree=None) -> dict:
+    """feed 跨分类移动后的**本地归属迁移**（Miniflux 侧的改属由调用方先完成）。
+
+    ★ 时序约定：真相层（Miniflux 的 `category_id`）已经改完、`_invalidate` 过，
+      再拿**新树**调这里 —— 本地清理一律以「feed 当前分类」为准（`decorate` /
+      `group_of` 同一条有效性规则），旧成员关系在改属那一刻就已经成了幽灵，
+      这里负责把它收回并做同名迁移。
+
+    ★ 规则（2026-11-30 定的「保留原分组名」语义）：
+      - 先记下 feed 改属前所在的**分组名**（`group_id` 为空 = 原在分类根，无可迁移）；
+      - 删掉这条已失效的成员关系（`group.category_id != 新分类` 了）；
+      - 若**新分类下**存在同名分组，则把 feed 挂进去（入组序排末尾）；
+        否则落到新分类根（未分组）。
+      - 换分类 = 换层 ⇒ 它在旧层里的手动顺序无意义，一并清掉。
+
+    ★ 返回 `{"from_group": 原分组名|None, "to_group_id": 新分组id|0}`，
+      供调用方在日志里说明去向。异常抛给调用方（treeviews 捕获后降级为
+      warning）—— 移动已成功，本地清理失败不该把整个移动报成失败。
+    """
+    tree = tree if tree is not None else _tree()
+    _nodes, cats = feed_index(tree)
+    fid = int(feed_id)
+    ncid = int(new_category_id)
+    if cats.get(fid) != ncid:
+        raise ValueError(f"feed {fid} 当前分类不是 {ncid}，本地迁移与真相层不一致")
+
+    member = FeedGroupMember.objects.filter(feed_id=fid).first()
+    from_group = None
+    if member is not None:
+        g = FeedGroup.objects.filter(id=member.group_id).first()
+        from_group = g.title if g else None
+        groupbackup.snapshot(f"move_feed_category:{fid}")
+        member.delete()
+
+    # 换分类 ⇒ 换层，旧层手动顺序无意义
+    treeorder.drop_ref(treeorder.KIND_FEED, fid)
+
+    # 同名迁移：新分类下找一个**标题完全一致**的分组（有多个取 sort/id 最小的）
+    to_group_id = 0
+    if from_group is not None:
+        g = FeedGroup.objects.filter(category_id=ncid, title=from_group) \
+            .order_by("sort", "id").first()
+        if g is not None:
+            FeedGroupMember.objects.create(feed_id=fid, group_id=g.id)
+            to_group_id = g.id
+
+    log.info("feed %s 跨分类迁移：原分组=%r → 新分组 id=%s", fid, from_group, to_group_id)
+    return {"from_group": from_group, "to_group_id": to_group_id}
+
+
 def cleanup_orphans(tree=None, *, scope_group_ids=None, purge_missing=False) -> int:
     """清无效成员：组已删 / feed 已不在该组的分类里（含源被删、分类被外部改过）。
 

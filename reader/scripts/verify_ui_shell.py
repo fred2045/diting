@@ -183,7 +183,7 @@ check("树空白处右键有「新建分类…」",
       'act: "cat-create"' in JS and "新建分类…" in JS)
 check("分类与分组菜单都有「添加 feed…」", JS.count('act: "feed-add"') == 2,
       JS.count('act: "feed-add"'))
-check("跨分类拖动被前端拦住", "跨分类移动暂未开放" in JS)
+check("跨分类拖动弹确认（不再硬拦）", "移动到分类" in JS)
 check("空分类有提示行", "空分类（右键添加 feed / 移除）" in TREE_BODY)
 check("分类节点带 data-empty", 'data-empty=' in TREE_BODY)
 check("空分类可右键移除", 'act: "cat-delete"' in JS and "/tree/category/delete" in JS)

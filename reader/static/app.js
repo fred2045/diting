@@ -137,8 +137,7 @@
 
   /* ---------------- 右键菜单 ---------------- */
   /* 同一分类下的所有分组（给 feed 的「移入分组」用）。
-     ★ P0 只在**同分类内**移动：跨分类 = 改 Miniflux 归属，会清零该源的解析错误
-       计数、让历史条目改属、并改变判据继承（见方案 §4.3）—— 后端也会拒绝。 */
+     ★ 右键「移入分组」只在**同分类内**移动（跨分类的入口是拖动）。 */
   function siblingGroups(node) {
     var cat = node.closest(".node.cat");
     if (!cat) return [];
@@ -256,7 +255,7 @@
 
       /* ---- feed 自身的编辑（写 Miniflux）----
          ★ 重命名放最后、删除放倒数第二：改名是常用动作但排在危险项之后不显眼，
-           而删除必须靠后且带确认。★ 不提供「切换分类」入口（跨分类的代价见服务端）。 */
+           而删除必须靠后且带确认。★ 不提供「切换分类」菜单项（跨分类靠拖动，弹确认）。 */
       var fa = node.querySelector("a");
       items.push({ label: "重命名", act: "feed-rename",
                    feed: feedId, title: fa ? fa.textContent.trim() : "" });
@@ -1176,8 +1175,9 @@
        1) **同一层、同一种行**（分类↔分类、目录↔同分类内的目录、feed↔同一层的 feed）
           = 重排：画插入线，松手后把**整层**顺序落库。
        2) feed 落在别一层的目录行 / 分类行 / 那些行里的 feed 上 = 换分组（原有语义）。
-          跨分类照旧拦：改 Miniflux 的 category_id 会清零 parsing_error_count、
-          把历史条目整体改属、立刻切换判据继承。
+          落在**别的分类** = 跨分类移动：改 Miniflux 的 category_id，会清零
+          parsing_error_count、把历史条目整体改属、立刻切换判据继承 ——
+          前端弹确认说明，后端照做 + 清理本地分组归属（同名分组迁移）。
        3) 其余一律不落（例如把目录拖到 feed 上）—— 混排不支持，目录段与裸 feed 段
           各自一层，插过去没有对应的存储位置。
      ★ 分类行 / 目录行**只有 `.grip` 手柄**能拖（`draggable` 在手柄上，不在行上）：
@@ -1369,7 +1369,7 @@
       });
   }
 
-  /* feed 换分组 / 出组（同分类内）。 */
+  /* feed 换分组 / 出组（同分类内）；跨分类 = 改 Miniflux 归属（弹确认）。 */
   function moveToGroup(target) {
     var node = drag.node;
     var feedCat = node.getAttribute("data-cat");
@@ -1378,10 +1378,33 @@
     var targetCat = catNode ? catNode.getAttribute("data-cat") : null;
     setDropNode(null);
 
+    /* 落在别的分类 = 跨分类移动。代价得先说清（后端照做，这里只负责确认）： */
     if (String(feedCat) !== String(targetCat)) {
-      window.toast("跨分类移动暂未开放：会清零解析错误计数并改写历史归属", 6000);
+      /* 目标是别分类下的目录行：跨分类只能落到「分类根」（同名分组由后端迁），
+         直接改指目标分类行，语义更清楚。 */
+      var feedTitle = node.querySelector("a") ? node.querySelector("a").textContent.trim() : "这个源";
+      var destName = catNode && catNode.querySelector("a")
+        ? catNode.querySelector("a").textContent.trim() : "新分类";
+      if (!confirm("把「" + feedTitle
+                 + "」移动到分类「" + destName + "」？\n\n"
+                 + "· 该源的全部历史条目会改属到新分类\n"
+                 + "· 解析错误计数会清零（正在报错的源会被洗白）\n"
+                 + "· 分级判据改为继承新分类的配置\n"
+                 + "· 若新分类下存在同名目录，会自动加入，否则落在分类根")) return;
+      postForm("/tree/feed/move",
+               { feed_id: node.getAttribute("data-feed"),
+                 target: "cat:" + targetCat })
+        .then(function (r) {
+          if (!r.ok) { window.toast("移动失败：" + (r.error || "未知错误"), 6000); return; }
+          window.toast(r.detail || "已移动到新分类", 2000);
+          if (r.warning) window.toast(r.warning, 8000);
+          location.reload();
+        }).catch(function () {
+          window.toast("移动请求失败，请重试", 6000);
+        });
       return;
     }
+
     if (isGroup &&
         String(target.getAttribute("data-group")) ===
           String(node.getAttribute("data-group"))) {

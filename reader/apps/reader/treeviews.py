@@ -6,10 +6,11 @@
   在此之前阅读器对 Miniflux 是只读的；本地写入只发生在虚拟分组层。
 - **feed 新增是同步的**：Miniflux 在 POST /v1/feeds 里会立刻抓取并解析 URL，
   慢源可能 10–30 秒。失败时什么都不写，前端也不会刷新树 —— 即"成功才进树"。
-- **跨分类移动仍然拒绝**：改 Miniflux 的 `category_id` 会
+- **跨分类移动（2026-11-30 放开）**：改 Miniflux 的 `category_id` 会
   ① 清零 `parsing_error_count` ② 历史条目整体改属 ③ 判据继承立刻变化
-  ④ 本地分组归属变成跨分类残留。这是独立的一次改动，不在本轮。
-  前端会在拖动时先拦一次，这里再兜一次（防绕过 UI 直接调接口）。
+  ④ 本地分组归属变成跨分类残留（需清理 + 同名分组迁移）。
+  这些是**可预期的行为**而非意外，前端拖动跨分类时弹确认说明，后端照做并
+  清理本地归属。落在同分类根 = 只出组（老语义）；落在别分类根 = 真改属。
 - **拖动重排只写本地顺序表**（`core.TreeOrder`，见 `core/treeorder.py`）：Miniflux
   侧一个字节都不动，所以重排不碰上面那条雷，也随时能「恢复默认顺序」（删掉本层的行）。
   归属（哪个源在哪个分类）与顺序（同层谁先谁后）是两件事，各写各的接口。
@@ -32,8 +33,6 @@ log = logging.getLogger(__name__)
 
 MAX_TITLE = 64
 MAX_URL = 2048
-CROSS_CATEGORY_MSG = ("跨分类移动暂未开放：它会清零该源的解析错误计数、"
-                      "把历史条目整体改属到新分类，并立刻切换判据继承")
 
 
 def _upstream_error(exc) -> str:
@@ -183,9 +182,8 @@ def feed_create(request):
 def feed_rename(request):
     """重命名 feed（**只改标题**）。
 
-    ★ 不支持切换分类：这里连 `category_id` 参数都不读 —— 改归属会清零解析错误
-      计数、让历史条目改属、并立刻切换判据继承（模块头的跨分类条款）。
-      要挪分类将来单做一次，不做"顺手"。
+    ★ 不支持切换分类：这里连 `category_id` 参数都不读 —— 切换分类是**独立的一步**
+      （拖动跨分类走 `feed_move`），不该"顺手"混在改名里。
     """
     fid = _int_param(request, "feed_id")
     title = _clean_title(request.POST.get("title"))
@@ -258,7 +256,9 @@ def feed_delete(request):
 def feed_move(request):
     """拖动落点：`group:<id>` = 移入该组；`cat:<id>` = 移出分组到该分类根。
 
-    ★ 同分类内才允许；跨分类一律拒绝（见模块头）。
+    ★ 同分类内移动走老逻辑（改本地分组归属）；落在**别的分类**的 `cat:<id>`
+      则放开为真实跨分类移动（改 Miniflux 归属 + 本地清理 + 同名分组迁移），
+      代价见模块头，前端拖动前已弹确认。
     """
     feed_id = _int_param(request, "feed_id")
     target = (request.POST.get("target") or "").strip()
@@ -278,8 +278,8 @@ def feed_move(request):
             rgroups.move_feed(feed_id, gid, tree=tree)
         except ValueError as exc:
             msg = str(exc)
-            if "本分类" in msg or "跨分类" in msg:
-                return _err(CROSS_CATEGORY_MSG, 409)
+            if "跨分类" in msg:
+                return _err("目录只能在它所属的分类内接收源（跨分类请拖到目标分类行）", 409)
             return _err(msg)
         except Exception as exc:  # noqa: BLE001
             return _err(f"移动失败：{exc}", 502)
@@ -292,13 +292,34 @@ def feed_move(request):
         current = treekit.cat_of(feed_id, tree)
         if current is None:
             return _err("这个源不在当前树里（可能已被删除）")
-        if current != cid:
-            return _err(CROSS_CATEGORY_MSG, 409)
+
+        if current == cid:
+            # 同分类根：只出组（老语义，不碰 Miniflux）
+            try:
+                rgroups.move_feed(feed_id, None, tree=tree)
+            except Exception as exc:  # noqa: BLE001
+                return _err(f"移出分组失败：{exc}", 502)
+            return _ok("已移出分组")
+
+        # ★ 跨分类：改 Miniflux 归属，再迁本地分组归属（同名分组迁移 / 落根）
         try:
-            rgroups.move_feed(feed_id, None, tree=tree)
+            get_datasource().move_feed_category(feed_id, cid)
         except Exception as exc:  # noqa: BLE001
-            return _err(f"移出分组失败：{exc}", 502)
-        return _ok("已移出分组")
+            log.warning("跨分类移动 feed %s → cat %s 失败：%s", feed_id, cid, exc)
+            return _err(f"跨分类移动失败：{_upstream_error(exc)}", 502)
+
+        warning = ""
+        moved_to = {"from_group": None, "to_group_id": 0}
+        try:
+            moved_to = rgroups.move_feed_category(feed_id, cid)
+        except Exception as exc:  # noqa: BLE001
+            warning = f"已改属新分类，但本地分组归属清理失败：{exc}"
+            log.warning("清理 feed %s 跨分类后的本地归属失败：%s", feed_id, exc)
+
+        log.info("跨分类移动 feed id=%s → cat=%s 分组迁移=%s",
+                 feed_id, cid, moved_to)
+        return _ok("已移动到新分类", feed_id=feed_id, category_id=cid,
+                   **moved_to, warning=warning)
 
     return _err("目标非法（应为 group:<id> 或 cat:<id>）")
 
