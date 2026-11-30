@@ -401,10 +401,12 @@ class GuardTest(AttachBase):
 class LoopToolTest(AttachBase):
     def test_tool_is_in_schema_and_whitelist(self):
         self.assertEqual(sorted(wl.ALLOWED_TOOLS),
-                         ["merge_into", "polish", "read", "set"])
-        self.assertEqual([t["function"]["name"] for t in wl.TOOLS][-1], "merge_into")
+                         ["copy_into", "merge_into", "polish", "read", "set"])
+        tool_names = [t["function"]["name"] for t in wl.TOOLS]
+        self.assertEqual(tool_names[-2:], ["merge_into", "copy_into"])
         self.assertIn("merge_into", wl.SYSTEM)
-        self.assertIn("merge_into", json.dumps(wl.TOOLS, ensure_ascii=False))
+        self.assertIn("copy_into", wl.SYSTEM)
+        self.assertIn("copy_into", json.dumps(wl.TOOLS, ensure_ascii=False))
 
     def test_exec_tool_falls_back_to_selected_slug(self):
         with patch("core.wiki_loop._polish_one", side_effect=self.fake_polish), \

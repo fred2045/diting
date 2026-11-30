@@ -753,6 +753,22 @@ ul.children { list-style: none; margin: 0; padding-left: 16px; }
 .grid th { background: #f3f2ed; font-weight: 600; }
 .grid td.wrap { white-space: normal; word-break: break-word; }
 .meta { color: var(--muted); font-size: 12px; margin: 6px 0; }
+/* ★ 复制件角标（2026-11-30）：与「新增」的蓝徽标有意用不同色（琥珀），一眼能分开
+   「本页自己有这条判断」和「本页借了别处的主编件」。
+   ⚠ 原来写的是 `border: 1px solid var(--border)` —— 这个变量在本文件里**不存在**
+   （只有 --line / --muted / --accent …），CSS 变量解析失败会让整条 border 声明失效，
+   角标退化成一段裸文字，看起来就像「根本没有标记」。变量色只许用已定义的那几个。 */
+.copy-badge {
+  display: inline-block;
+  padding: 0 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 18px;
+  color: #8a6a14;
+  border: 1px solid #e4d3a4;
+  background: #fbf4e3;
+}
 .prompt-box {
   background: #fbfbf9;
   border: 1px solid var(--line);

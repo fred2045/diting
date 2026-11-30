@@ -69,6 +69,15 @@ FM_KEY_ONLY = ("tags",)
 
 CONFIDENCE_OK = ("high", "medium", "low")
 
+#: 候选的「复制件」后缀（2026-11-30）。候选真值在 SQLite，页面 candidates 永远是引用：
+#:   - `305`（裸 id）= 本页是这条候选的**主编页**（归属页）；
+#:   - `305-copy`      = 本页是这条候选的**复制件**（镜像），真值仍在主编页。
+#: ★ 不变式：同一候选的裸 id（主编件）最多出现在一页；`-copy` 可出现在任意多页。
+#: ★ 后缀只此一个、且用 `-` 分隔：`int("305-copy")` 会失败，所以凡是要「看后缀」
+#:   的地方必须走 `parse_candidate_ref`，不能靠 `int()` 的 ValueError 隐式跳过。
+#:   将来若有别的角色（如 -transclusion），在这里扩 slot，别各处 split('-')。
+COPY_SUFFIX = "-copy"
+
 #: 第十步「删页提案」的瞬时 frontmatter 字段。**只在草稿里有意义**，入库时一律剥掉：
 #: `retire` = 删除稿里真正要废弃的候选集合；`retire_from` = 这份搬迁稿来自哪一页。
 #: 留在库里会被下一次提案的守恒守卫扫到，把一份已经定稿的页误认成待审搬迁稿。
@@ -436,19 +445,91 @@ def parse_front(text: str) -> tuple:
     return data, text[m.end():]
 
 
+def parse_candidate_ref(ref) -> tuple:
+    """一条 candidates 引用 → `(裸 id: int, 角色: str)`；无法解析返回 `(0, '')`。
+
+    ★ 显式拆解「裸 id + 角色后缀」，取代靠 `int()` 抛 ValueError 的隐式跳过
+      （2026-11-30）：那样 `305-copy` 会被静默当成脏值丢掉，而真正的脏值
+      `305x` 和合法的复制件在解析层不可区分。这里判据只此一份 ——
+      凡是「要看后缀」的调用方（polish 装配、溯源、重复归属守卫）都走本函数。
+    ★ 返回值：裸 id 恒为 int（复制件也还原成裸 id，查 SQLite 用）；角色为
+      `''`（主编件）或 `'copy'`（复制件）；无法解析则 `(0, '')`，调用方据
+      裸 id == 0 决定报幽灵候选还是跳过。
+    """
+    s = str(ref).strip()
+    is_copy = s.endswith(COPY_SUFFIX)
+    base = s[: -len(COPY_SUFFIX)] if is_copy else s
+    try:
+        cid = int(base)
+    except (TypeError, ValueError):
+        return 0, ""
+    if cid <= 0:
+        return 0, ""
+    return cid, "copy" if is_copy else ""
+
+
 def _cand_ids(fm: dict) -> list:
-    """frontmatter 的 `candidates:` → int 列表（脏值跳过，不猜）。
+    """frontmatter 的 `candidates:` → **裸 id** int 列表（脏值跳过，不猜）。
 
     ★ 为什么收在这里：草稿和已入库页都靠它回答「这页由哪些候选编译而来」。
       编译的幂等判据要同时读这两处（见 `ingest._compiled_ids`），口径必须一份 ——
       各写一遍迟早松紧不一，症状是「草稿阶段认得出、入库之后就认不出」。
+    ★★ 2026-11-30：复制件 `305-copy` 也**还原成裸 id 305** 计入本列表 ——
+      守恒 / 幂等 / discard 释放这些「只关心候选在不在本页」的消费者按裸 id
+      运算，复制件和主编件等价，自动并入。要看「是不是复制件」的调用方请用
+      `parse_candidate_ref` 或 `primary_cand_ids`，不要依赖本函数丢了后缀。
     """
     out = []
     for i in fm.get("candidates") or []:
-        try:
-            out.append(int(str(i).strip()))
-        except (TypeError, ValueError):
-            continue
+        cid, _role = parse_candidate_ref(i)
+        if cid:
+            out.append(cid)
+    return out
+
+
+def primary_cand_ids(fm: dict) -> list:
+    """只返回**主编件**（不带 `-copy` 后缀）的裸 id。重复归属守卫专用。
+
+    ★ 「同一候选的裸 id（主编件）最多出现在一页」这条不变式的判据入口：
+      复制件（`305-copy`）允许出现在任意多页，不进本列表。
+    """
+    out = []
+    for i in fm.get("candidates") or []:
+        cid, role = parse_candidate_ref(i)
+        if cid and not role:
+            out.append(cid)
+    return out
+
+
+def copy_cand_ids(fm: dict) -> list:
+    """只返回**复制件**（带 `-copy` 后缀）的裸 id。转正逻辑的候选来源。"""
+    out = []
+    for i in fm.get("candidates") or []:
+        cid, role = parse_candidate_ref(i)
+        if cid and role == "copy":
+            out.append(cid)
+    return out
+
+
+def _cand_refs(fm: dict) -> list:
+    """frontmatter 的 `candidates:` 引用列表（保序，**主编件 int / 复制件 str**）。
+
+    ★ 与 `_cand_ids`（一律还原成裸 id）的区别：这里保留 `305-copy` 的后缀，供
+      「要看后缀」的消费者用 —— polish 素材渲染（`candidate_list_text`）、agent
+      read 的 candidates 字段（让模型看见哪些是复制件）。
+    ★★ 无后缀的引用**还原成 int 裸 id**，与历史行为一致（`parse_front` 把
+      `candidates: [1, 2]` 读成字符串 `['1', '2']`，这里转回 int，避免下游
+      `details.get(ref)` / 断言因类型漂移而失败）。复制件则保留 `305-copy` 字符串。
+    """
+    out = []
+    for ref in fm.get("candidates") or []:
+        cid, role = parse_candidate_ref(ref)
+        if role == "copy":
+            out.append(f"{cid}{COPY_SUFFIX}")
+        elif cid:
+            out.append(cid)
+        else:
+            out.append(ref)   # 脏值原样保留，交给幽灵候选判据报出来
     return out
 
 
@@ -859,6 +940,37 @@ def ensure_draft_ids() -> int:
     return done
 
 
+def resolve_draft_target(name: str) -> tuple:
+    """把审批对话里的目标 `D123` / `<slug>` 解析成**待审批草稿**的 slug。
+
+    ★ 复制动作（`copy_into`）的目标可以是草稿，也可以是已入库页；本函数只管
+      草稿那一半：认 `D<draft_id>`（稳定编号，见 `ensure_draft_ids`）和精确 slug。
+      找不到返回 `(None, 原因)`，调用方据此回落到「已入库页」解析。
+    ★ D 编号是展示层身份，不是列表位置：按 `draft_id` 字段精确比，不猜、不模糊。
+    """
+    name = (name or "").strip()
+    if not name:
+        return None, "缺少目标"
+    drafts = list_drafts()
+    # D<数字> —— 按 draft_id 精确匹配
+    # ★ 只认**大写 D**：小写开头的是 slug（如 d2），IGNORECASE 会把它误认成
+    #   编号 D2 指到别的草稿（2026-11-30 实测踩到）。
+    m = re.fullmatch(r"D(\d+)", name)
+    if m:
+        want = int(m.group(1))
+        hits = [d["slug"] for d in drafts if d.get("draft_id") == want]
+        if len(hits) == 1:
+            return hits[0], ""
+        if len(hits) > 1:
+            return None, f"草稿编号 D{want} 对应多份草稿，无法判定"
+        return None, f"没有编号为 D{want} 的草稿"
+    # 精确 slug
+    hits = [d["slug"] for d in drafts if d["slug"] == name]
+    if len(hits) == 1:
+        return hits[0], ""
+    return None, f"没有名为 {name!r} 的待审批草稿"
+
+
 def list_drafts() -> list:
     """待审批草稿（`.drafts/*.md` 平铺，不含 `.discarded`）。
 
@@ -883,6 +995,11 @@ def list_drafts() -> list:
             "confidence": fm.get("confidence") or "",
             "sources": fm.get("sources") or [],
             "candidates": _cand_ids(fm),
+            # ★ 原始引用（保 `305-copy` 后缀）：`candidates` 是**裸 id**，供守恒 /
+            #   幂等 / 废弃按「候选集合」算；`refs` 是**带角色**的形态，供「谁主编、
+            #   谁是镜像」以及「写回时别把复制件洗成主编件」这类判据用。两个视角
+            #   并存 —— 别拿 `candidates` 去还原形态，后缀在那里已经没了。
+            "refs": _cand_refs(fm),
             # ★ `merges` = 这份草稿不是新页，而是「改写已有页 <slug>」（阶段 2.3d）。
             #   审批时靠它走覆盖分支；没有它就是普通新页。
             "merges": str(fm.get("merges") or "").strip(),
@@ -1205,6 +1322,144 @@ def _release_candidates(ids) -> tuple:
     return n, ""
 
 
+def has_copy_elsewhere(cid: int, exclude_path) -> bool:
+    """除 `exclude_path`（即将被删的主编页）外，是否还有别页挂着该候选的 copy。
+
+    ★ 删页前判断：有 copy ⇒ 该候选删页后会被 `promote_copy_on_removal` 转正，
+      因此**不能**在删页时废弃它。判据按裸 id + `role == 'copy'`，跳过排除页。
+    """
+    for p in list((root() / ".drafts").glob("*.md")) + \
+             [x for x in (root() / "wiki").rglob("*.md") if x.name != "index.md"]:
+        if p == exclude_path:
+            continue
+        try:
+            fm, _ = parse_front(p.read_text(encoding="utf-8"))
+        except OSError:
+            continue
+        for ref in fm.get("candidates") or []:
+            c, role = parse_candidate_ref(ref)
+            if c == cid and role == "copy":
+                return True
+    return False
+
+
+def promote_copy_on_removal(affected_ids) -> dict:
+    """主编件被移除后，给「只剩复制件、没有主编」的候选转正一个 copy。
+
+    ★ 2026-11-30：不变式是「同一候选的裸 id（主编件）最多出现在一页」。当唯一的
+      主编页被退稿 / 删页，而该候选还有 `-copy` 镜像散落在别页时，若没人转正，
+      这条候选就成了「孤儿主编」（仍活着、仍被引用，却没有归属页）。本函数从
+      copy 里**确定性地**挑一个转正（扫描顺序第一个，不用随机 —— 可测、可回溯）。
+
+    ★ 触发时机：在移除动作**写盘之后**调用（此时扫描到的是移除后的状态）。只处理
+      `affected_ids`（刚受影响的候选），不做全局扫描，避免误动历史遗留的孤儿。
+
+    返回 `{裸id: 转正到的页路径(相对 wiki 根)}`。空 dict = 没有需要转正的。
+    ★ 只读 + 按行改 frontmatter 的 candidates（`-copy` → 裸 id），并给草稿打 stale
+      （正文的归属描述可能要重编）；已入库页改完直接落盘并重建 sources。
+    """
+    want = sorted({i for i in (affected_ids or []) if isinstance(i, int)})
+    if not want:
+        return {}
+    want_set = set(want)
+
+    # ① 扫全部产物：{裸id: {"primary": [页], "copies": [(页, 原始ref)]}}
+    holders = {i: {"primary": [], "copies": []} for i in want}
+    sources = []   # (path, fm, is_draft)
+
+    r = root()
+    for p in sorted((r / ".drafts").glob("*.md")):
+        try:
+            fm, _ = parse_front(p.read_text(encoding="utf-8"))
+        except OSError:
+            continue
+        sources.append((p, fm, True))
+    for p in sorted((r / "wiki").rglob("*.md")):
+        if p.name == "index.md":
+            continue
+        try:
+            fm, _ = parse_front(p.read_text(encoding="utf-8"))
+        except OSError:
+            continue
+        sources.append((p, fm, False))
+
+    for p, fm, _draft in sources:
+        for ref in fm.get("candidates") or []:
+            cid, role = parse_candidate_ref(ref)
+            if cid not in want_set:
+                continue
+            if role == "copy":
+                holders[cid]["copies"].append((p, ref))
+            else:
+                holders[cid]["primary"].append(p)
+
+    # ② 只给「无主编 + 有 copy」的候选转正，取扫描顺序第一个 copy
+    promoted = {}
+    for cid in want:
+        h = holders[cid]
+        if h["primary"] or not h["copies"]:
+            continue
+        path, old_ref = h["copies"][0]
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            log.warning("转正读不到 %s，跳过 #%d", path, cid)
+            continue
+        new_ref = str(cid)
+        # 按行替换：只改 candidates 行里那一个 `-copy` 引用，不碰别的字段
+        new_text, n = _replace_cand_ref_in_text(text, old_ref, new_ref)
+        if n < 1:
+            log.warning("转正没找到引用 %s in %s，跳过 #%d", old_ref, path, cid)
+            continue
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        try:
+            tmp.write_text(new_text, encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError as exc:
+            log.error("转正写盘失败 %s：%s", path, exc)
+            continue
+        # 草稿打 stale 等重编；已入库页改的是引用形态，正文归属描述也应更新，但
+        # 不在本函数触发 LLM（那是 polish 的职责），只做索引重建。
+        rel = path.relative_to(r).as_posix()
+        promoted[cid] = rel
+        log_append("promote-copy", rel,
+                   f"候选 #{cid} 的主编页被移除，{old_ref} 转正为主编")
+    if promoted:
+        rebuild_sources_index(mark_log=False)
+    return promoted
+
+
+def _replace_cand_ref_in_text(text: str, old_ref, new_ref) -> tuple:
+    """在 frontmatter 的 `candidates:` 行里把 `old_ref` 换成 `new_ref`。
+
+    ★ 按行、按 token 替换，绝不整段重序列化（保住 facts/merges 等其它行）。
+      只动 candidates 那一行、只动精确匹配的那一个引用（`'305-copy'` 带引号也认）。
+    返回 `(新文本, 替换次数)`。
+    """
+    m = _FM_RE.match(text or "")
+    if not m:
+        return text, 0
+    lines = m.group(1).splitlines()
+    old_s, new_s = str(old_ref).strip("'\""), str(new_ref)
+    n = 0
+    for i, ln in enumerate(lines):
+        if not re.match(r"^candidates\s*:", ln):
+            continue
+        head, _, tail = ln.partition(":")
+        refs = [x.strip() for x in tail.strip().strip("[]").split(",") if x.strip()]
+        changed = False
+        for j, ref in enumerate(refs):
+            if ref.strip("'\"") == old_s:
+                refs[j] = new_s
+                n += 1
+                changed = True
+        if changed:
+            lines[i] = f"{head}: [{', '.join(refs)}]"
+    if not n:
+        return text, 0
+    return "---\n" + "\n".join(lines) + "\n---\n" + text[m.end():], n
+
+
 def _approve_delete(slug: str, info: dict) -> tuple:
     """审批「删页」：`edits` 的空形态（第八步）。备份 → 候选回池 → 删页 → 清关联。
 
@@ -1228,12 +1483,19 @@ def _approve_delete(slug: str, info: dict) -> tuple:
     old_ids = list(info.get("removed") or [])
 
     bak = _merge_backup(page_src, info["edits"])
-    released, rel_err = _release_candidates(old_ids)
+    # ★ 2026-11-30：被删页挂的候选若在别页还有 copy 镜像，删主编页时转正一个
+    #   copy 而非废弃候选（理解甲：候选本体独立于页面存活）。这些候选不进废弃
+    #   名单；其余的维持「先废弃预检、失败则中止删页」的安全契约。
+    promotable = {i for i in old_ids if has_copy_elsewhere(i, page_src)}
+    to_release = [i for i in old_ids if i not in promotable]
+    released, rel_err = _release_candidates(to_release)
     if rel_err:
         return False, rel_err + " —— 这一页没有删"
     page_src.unlink()
     index_remove(old_rel)
     info["src"].unlink()                 # 草稿功成身退
+    # 转正必须在 page_src.unlink 之后扫描（此时主编件已消失）
+    promoted = promote_copy_on_removal(old_ids)
 
     # ★ 两个索引都要全量重建：正文里的 `[[wikilink]]` 是 backlinks 的来源，
     #   页没了它那份也要跟着更新（断链会**保留**，见函数头）。
@@ -1241,14 +1503,18 @@ def _approve_delete(slug: str, info: dict) -> tuple:
     backlinks = rebuild_backlinks_index(mark_log=False)
     dangling = list(backlinks.get(page_src.stem) or [])
 
-    note = (f"{len(body)} 字 · 候选 {len(old_ids)} 条回池废弃"
-            f"（实际更新 {released} 条） · 旧版 {bak.relative_to(r).as_posix()}")
+    note = (f"{len(body)} 字 · 候选 {len(old_ids)} 条"
+            f"（废弃 {released} 条、复制件转正 {len(promoted)} 条）"
+            f" · 旧版 {bak.relative_to(r).as_posix()}")
+    if promoted:
+        note += " · 转正：" + "、".join("#%d→%s" % (k, v) for k, v in promoted.items())
     if dangling:
         note += " · 仍有 %d 页链向它：%s" % (len(dangling), "、".join(dangling))
     log_append("delete-page", old_rel, note)
     return True, {"page": old_rel, "domain": page_src.parent.name,
                   "title": fm.get("title") or info["edits"],
-                  "deleted": True, "released": old_ids, "released_n": released,
+                  "deleted": True, "released": to_release, "released_n": released,
+                  "promoted_copies": promoted,
                   # ★ 第十步：旧格式删除稿的显式回退要说出来，不能藏在日志里。
                   "retire_legacy": bool(info.get("retire_legacy")),
                   "retire_note": info.get("retire_note") or "",
@@ -1469,9 +1735,13 @@ def discard(slug: str, reason: str = "", *, sync_report: dict = None) -> tuple:
     if not src.exists():
         return False, f"草稿不存在：{slug}"
     try:
-        cids = _cand_ids(parse_front(src.read_text(encoding="utf-8"))[0])
+        src_fm = parse_front(src.read_text(encoding="utf-8"))[0]
     except OSError:
-        cids = []
+        src_fm = {}
+    cids = _cand_ids(src_fm)
+    # ★ 2026-11-30：本稿挂的**主编件**随退稿被移除。若这些候选在别页只剩 copy
+    #   镜像，转正常一个补位（在 os.replace 之后调，扫描到的是移除后的状态）。
+    removed_primaries = primary_cand_ids(src_fm)
     box = r / ".drafts" / ".discarded"
     box.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -1479,6 +1749,7 @@ def discard(slug: str, reason: str = "", *, sync_report: dict = None) -> tuple:
     os.replace(src, dst)
     # ★ 审批标记跟着页走：页退了标记必须清掉，否则「已审 x/y」计数里留幽灵
     drop_approved(slug)
+    promoted = promote_copy_on_removal(removed_primaries)
     # ★ 候选废弃在**挪走之后**算：此时 list_drafts() 已不含本稿，
     #   「仍被别处引用」才是真剩余（合并归档的候选此刻已写进合并稿）。
     released, rel_err = [], ""
@@ -1495,11 +1766,15 @@ def discard(slug: str, reason: str = "", *, sync_report: dict = None) -> tuple:
             len(released), "、".join("#%d" % i for i in released))
     if rel_err:
         note += " · 候选废弃失败：" + rel_err
+    if promoted:
+        note += " · 复制件转正 %d 条（%s）" % (
+            len(promoted), "、".join("#%d→%s" % (k, v) for k, v in promoted.items()))
     log_append("discard", f".drafts/{slug}.md", note)
     sync = sync_discard_references(slug)
     if sync_report is not None:
         sync_report.update(sync)
         sync_report["released_candidates"] = released
+        sync_report["promoted_copies"] = promoted
         if rel_err:
             sync_report["release_error"] = rel_err
     return True, dst.relative_to(r).as_posix()
@@ -1524,10 +1799,21 @@ def _cross_page_candidates(drafts: list) -> list:
     ★ 必须在入库**前**取快照：approve 之后刚入库的页也会进 `pages()`，
       自己和自己比 ⇒ 每条都报重复，这个字段就废了。
     """
-    owner = {}
-    for pg in pages():
-        for cid in pg["candidates"]:
-            owner.setdefault(str(cid), pg["page"])
+    # ★ 2026-11-30：按**原始引用**判角色——只有「草稿里的主编件 vs 已入库页的
+    #   主编件」同裸 id 才是真重复；`-copy` 镜像跨页出现是用户主动复制的合法
+    #   共享，不报（报了会逼人「修」掉一个有意为之的复制）。
+    owner = {}   # 裸 id → (已入库页路径, 是否主编件)
+    for p in sorted((root() / "wiki").rglob("*.md")):
+        if p.name == "index.md":
+            continue
+        try:
+            fm, _ = parse_front(p.read_text(encoding="utf-8"))
+        except OSError:
+            continue
+        for ref in fm.get("candidates") or []:
+            cid, role = parse_candidate_ref(ref)
+            if cid and role != "copy":
+                owner.setdefault(cid, p.relative_to(root()).as_posix())
     out = []
     for d in drafts:
         # ★ 合并稿 / 替换稿的候选**本来就该**与目标页重叠：合并只能加、编辑是在
@@ -1538,8 +1824,16 @@ def _cross_page_candidates(drafts: list) -> list:
         #   这里跳过的是**报告**，不是守恒守卫（后者读真实文件、扫全集）。
         if d["merges"] or d.get("edits") or d.get("retire_from"):
             continue
-        for cid in d["candidates"]:
-            hit = owner.get(str(cid))
+        try:
+            fm, _ = parse_front(
+                (root() / ".drafts" / f"{d['slug']}.md").read_text(encoding="utf-8"))
+        except OSError:
+            fm = {}
+        for ref in fm.get("candidates") or []:
+            cid, role = parse_candidate_ref(ref)
+            if role == "copy":
+                continue
+            hit = owner.get(cid)
             if hit:
                 out.append({"candidate": cid, "slug": d["slug"], "already_in": hit})
     return out
@@ -1925,7 +2219,10 @@ def save_draft(slug: str, body: str, *, drop_fm=(), set_fm=None) -> tuple:
 # ------------------------------------------------------------------ 正文形态 A（第十三步）
 #: 从「候选明细素材」里抽 `#<id>`（程序校验用，不是给人看的）。只认顶层 `- \`#N\``
 #: 行，不会把缩进的「原话 / 出处」续行误当成另一条候选。
-_LIST_ID_RE = re.compile(r"^\s*-\s+`#(\d+)`", re.M)
+#: ★ 2026-11-30：`(\d+)(?:-copy)?` 显式认复制件后缀，group(1) 恒为**裸 id** ——
+#:   素材里展示成 `#305-copy`，守卫比对时还原成 305，与 `_cand_ids(fm)` 的裸 id
+#:   口径对齐。不靠 `\d+` 撞到 `-` 隐式截断，是同一个「显式判断」纪律。
+_LIST_ID_RE = re.compile(r"^\s*-\s+`#(\d+)(?:-copy)?`", re.M)
 
 #: 候选来源的中文标签（polish 素材 / 溯源区共用一份口径，别各写一遍）。
 _QF_ZH = {"mine": "我的原话", "highlight": "划出的原文", "article": "正文事实"}
@@ -1942,16 +2239,23 @@ def candidate_list_text(ids: list, details: dict) -> str:
       「这页不含它」。
     ★ 素材与写回共用这一份，别一处算一处（漏一处就是「模型照旧清单写、
       文件却换了新清单」）。
+    ★★ 2026-11-30：`ids` 可以是 int 裸 id，也可以是带 `-copy` 后缀的引用
+      （草稿/页的**原始** candidates）。复制件按裸 id 查 `details`（内容同一条
+      候选），但展示时**保留后缀** `#305-copy` —— 让模型/polish 看得见「这条是
+      复制来的」，同时 `_listed_ids` 把它还原成裸 id 供守卫比对。
     """
     out = []
     if not ids:
         out += ["（本页暂无候选，以 frontmatter 的 `candidates` 为准。）", ""]
-    for i in ids:
-        d = details.get(i) or {}
+    for ref in ids:
+        cid, role = parse_candidate_ref(ref)
+        shown = f"{ref}" if isinstance(ref, str) else str(cid)
+        d = details.get(cid) or {}
         if not d:
-            out.append(f"- `#{i}` （候选不存在或已丢弃）")
+            out.append(f"- `#{shown}` （候选不存在或已丢弃）")
             continue
-        out.append(f"- `#{i}` {(d.get('claim') or '').strip()}".rstrip())
+        marker = "（复制件）" if role == "copy" else ""
+        out.append(f"- `#{shown}` {(d.get('claim') or '').strip()}{marker}".rstrip())
         # ★ 第十三步：把候选的 `quote_from`（谁说的）显式喂进素材。三块下沉后，
         #   「判断 / 素材 / 在意」的区分就靠这一行给模型，不再靠正文分块。
         qf = str(d.get("quote_from") or "").strip()

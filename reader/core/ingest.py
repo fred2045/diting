@@ -2091,19 +2091,28 @@ def _compose_page(group, cands_by_id, payload_text, old_page=None) -> tuple:
       S1 才是那份素材的消费者。
     """
     ids = list(group["cand_ids"])
+    # ★ 2026-11-30：ids 是裸 id（编译/普通 merge 路径），但 `cands_by_id` 也用裸 id
+    #   作 key。这里统一走 parse_candidate_ref 取裸 id，兼容调用方将来传 `305-copy`
+    #   原始引用（复制动作另走 copy_candidates_to_page，不靠这里追加后缀）。
+    bare_ids = [wstore.parse_candidate_ref(i)[0] for i in ids]
     dropped = [{"cand_id": i, "why": "候选读不到（已丢弃或不在本批）"}
-               for i in ids if i not in cands_by_id]
+               for i in bare_ids if i not in cands_by_id]
     if dropped:
         return "", "", dropped, ("候选读不到：%s"
                                  % "、".join(str(d["cand_id"]) for d in dropped))
-    cands = [cands_by_id[i] for i in ids]
+    cands = [cands_by_id[i] for i in bare_ids]
     merging = bool(old_page)
     ofm = (old_page or {}).get("fm") or {}
-    old_ids = [int(i) for i in (ofm.get("candidates") or [])] if merging else []
+    # ★★ 2026-11-30：保留老页 candidates 的**原始引用形态**（含 `-copy` 后缀）——
+    #   往一个已有复制件的页再并候选时，若还原成裸 id 再写回，会把 `305-copy`
+    #   的后缀抹掉，复制关系静默丢失。noop 判据另用裸 id 集合（复制件与主编件
+    #   在「这候选在不在本页」上等价）。
+    old_refs = list(ofm.get("candidates") or []) if merging else []
+    old_ids = wstore._cand_ids(ofm) if merging else []
 
     # ★ noop 改成**程序判据**：这一组的候选老页全都有了，就不必再出一份草稿。
     #   旧实现靠 S2 模型说「同义跳过」，S2 退役后不能留一个只有模型能给的判据。
-    if merging and set(ids) <= set(old_ids):
+    if merging and set(bare_ids) <= set(old_ids):
         return "", "", [{"cand_id": None, "why": "这一页已有这些候选，本次没有新增"}], ""
 
     conf_rank = {"high": 3, "medium": 2, "low": 1}
@@ -2113,7 +2122,8 @@ def _compose_page(group, cands_by_id, payload_text, old_page=None) -> tuple:
         slug = old_page["slug"]
         domain = old_page["domain"]
         sources = sorted(set(ofm.get("sources") or []) | new_sources)
-        cand_ids = list(dict.fromkeys(old_ids + ids))
+        # ★ 保留老页原始引用（含 `-copy`），追加本次裸 id —— 见上方 old_refs 注释。
+        cand_ids = list(dict.fromkeys(old_refs + ids))
         conf = str(ofm.get("confidence") or "").strip().lower()
         if conf not in conf_rank:
             conf = "medium"
@@ -2701,8 +2711,11 @@ def _compile_locked(cand_ids=None, source=None) -> dict:
                 rep_fm, _rb = wstore.parse_front(rep_text)
                 drop_set = set(plan["take"])
                 keep = [i for i in wstore._cand_ids(rep_fm) if i not in drop_set]
+                # ★ 留下的候选保原形态（`305-copy` 不洗成 `305`）：拆页只搬引用。
+                _forms = wagent._refs_of_fm(rep_fm)
                 rep_path.write_text(wstore._set_fm_line(
-                    rep_text, "candidates", "[%s]" % ", ".join(str(i) for i in keep)),
+                    rep_text, "candidates",
+                    "[%s]" % ", ".join(str(_forms.get(i, i)) for i in keep)),
                     encoding="utf-8")
             except OSError as exc:
                 log.error("拆页替换稿改写失败 %s：%s", plan["from"], exc, exc_info=True)
@@ -3246,7 +3259,11 @@ def attach_candidates_to_page(from_slug: str, cand_ids, to_slug: str) -> tuple:
         merge_slug = target
 
     # 源草稿：只改 candidates 一行 + 打 stale，其余 frontmatter 顺序原样保留。
-    src_text = wa._mark_body_stale(wa._rewrite_fm(raw, {"candidates": keep}))
+    # ★ 留下的候选要保住原形态（`305-copy` 不能洗成 `305`）——同样是把「搬引用」
+    #   和「改引用角色」分开。形态映射取自内存里的 `raw`，不再读一次盘。
+    _fm = wa._refs_of_text(raw)
+    src_text = wa._mark_body_stale(wa._rewrite_fm(
+        raw, {"candidates": [_fm.get(i, i) for i in keep]}))
     pairs = [(src, src_text)]
     wrote_merge = text is not None
     if wrote_merge:
@@ -3274,6 +3291,159 @@ def attach_candidates_to_page(from_slug: str, cand_ids, to_slug: str) -> tuple:
                   "existing": existed, "moved": ids, "added": added,
                   "kept": keep, "polished": polished, "polish_failed": failed}
 
+
+def copy_candidates_to_page(from_slug: str, cand_ids, to: str) -> tuple:
+    """把草稿里的候选**复制**到另一页 —— 源稿保留，目标页得到 `-copy` 镜像。
+
+    审批对话 `copy_into` 工具的落点（2026-11-30）。与 `attach_candidates_to_page`
+    （移动）的唯一语义差异：**源草稿一条不动**（`keep = 全部`），目标页追加的
+    引用带 `COPY_SUFFIX` 后缀（`305-copy`），真值仍在主编页/候选本体。
+
+    ★ 目标 `to` 可以是：
+      - 待审批草稿：`D<draft_id>` 或精确 slug（走 `wstore.resolve_draft_target`）；
+      - 已入库页：精确 slug / title（走 `resolve_merge_target`，产出/更新并入稿）。
+      草稿优先解析：同名时草稿先命中（复制是往草稿里加镜像，不是覆盖已入库页）。
+
+    ★ 幂等：目标已有该裸 id 的引用（主编或 copy）时跳过，不重复追加 —— 同一
+      候选在一页里既是主编又是 copy 违反不变式。
+
+    ★ 不经过 `wiki_agent.set` 的一致性守卫（与 merge_into 同理：那是草稿间搬运
+      的守恒判据，复制是「凭空多一条镜像」，归本函数自己保证幂等）。
+
+    ★ 只重编目标稿（源稿候选没变，正文不提归属，无需重编）。
+
+    返回 `(ok, payload_or_err)`。payload 含 `from / to / draft / copied / added /
+    target_kind / polished / polish_failed`。
+    """
+    from core import wiki_loop
+
+    from_slug = (from_slug or "").strip()
+    to = (to or "").strip()
+    if not wstore._safe_slug(from_slug):
+        return False, f"源草稿名非法：{from_slug!r}"
+
+    box = wstore.root() / ".drafts"
+    src = box / f"{from_slug}.md"
+    if not src.exists():
+        return False, f"草稿不存在：{from_slug}"
+    try:
+        src_fm, _ = wstore.parse_front(src.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return False, f"读草稿 {from_slug} 失败：{exc}"
+    src_bare = wstore._cand_ids(src_fm)
+
+    try:
+        ids = list(dict.fromkeys(int(i) for i in (cand_ids or [])))
+    except (TypeError, ValueError):
+        return False, f"cand_ids 必须是候选 id 列表：{cand_ids!r}"
+    if not ids:
+        return False, "没有指定要复制的候选"
+    missing = [i for i in ids if i not in src_bare]
+    if missing:
+        return False, ("候选 %s 不在草稿 %s 里，复制不了（这页有 %s）"
+                       % ("、".join(str(i) for i in missing), from_slug,
+                          "、".join(str(i) for i in src_bare) or "无"))
+    live = {c.id for c in IngestCandidate.objects.filter(
+        id__in=ids, status__in=INGEST_LIVE_STATUS)}
+    ghost = [i for i in ids if i not in live]
+    if ghost:
+        return False, ("候选 %s 已丢弃或不存在，不能复制"
+                       % "、".join(str(i) for i in ghost))
+
+    # ── 目标解析：草稿优先，其次已入库页 ──
+    draft_slug, d_err = wstore.resolve_draft_target(to)
+    target_kind = "draft" if draft_slug else "page"
+    compose_old = None   # 首次并入已入库页时给 _compose_page 的合并底稿
+    if draft_slug:
+        dst_path = box / f"{draft_slug}.md"
+        if not dst_path.exists():
+            return False, f"目标草稿不存在：{draft_slug}"
+        try:
+            dst_fm, _ = wstore.parse_front(dst_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            return False, f"读目标草稿 {draft_slug} 失败：{exc}"
+        write_slug = draft_slug
+    else:
+        target, _why = resolve_merge_target(to)
+        if not target:
+            return False, (f"目标 {to!r} 既不是待审批草稿（{d_err}），"
+                           "也不是已入库页；可用草稿 D编号/slug，或已入库页 slug/标题")
+        # 已入库页 → 生成/更新并入稿（复用 attach 的命名与发现逻辑）
+        merge_slug, merge_page = _merge_draft_for(target)
+        if merge_slug is None and (box / f"{target}.md").exists():
+            return False, (f".drafts/{target}.md 已有一份待审草稿（不是并入稿），"
+                           "先处理它再复制")
+        if merge_slug is not None:
+            write_slug = merge_slug
+            try:
+                dst_fm, _ = wstore.parse_front(
+                    (box / f"{merge_slug}.md").read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                return False, f"读并入稿 {merge_slug} 失败：{exc}"
+        else:
+            write_slug = target
+            entry = next((p for p in wstore.pages() if p["slug"] == target), None)
+            if entry is None:
+                return False, f"读不到目标页 {target}"
+            old = _load_page(entry)
+            if old is None:
+                return False, f"读不到目标页 {target}"
+            dst_fm = old["fm"]
+            compose_old = old
+
+    # ── 追加复制引用（幂等）──
+    dst_refs = list(wstore._cand_refs(dst_fm))
+    dst_bare = set(wstore._cand_ids(dst_fm))
+    added = [i for i in ids if i not in dst_bare]   # 主编或 copy 已存在都跳过
+    if not added:
+        return False, "目标页已经有这些候选（主编件或复制件），本次没有新增"
+    new_refs = dst_refs + [f"{i}{wstore.COPY_SUFFIX}" for i in added]
+
+    dst_path = box / f"{write_slug}.md"
+    try:
+        old_text = dst_path.read_text(encoding="utf-8") if dst_path.exists() else ""
+    except OSError as exc:
+        return False, f"读目标稿 {write_slug} 失败：{exc}"
+
+    if old_text:
+        # 已有草稿/并入稿：按行替换 candidates，标 stale 等 polish
+        text = wstore._set_fm_line(
+            old_text, "candidates",
+            "[" + ", ".join(str(r) for r in new_refs) + "]")
+        text = wstore._set_fm_line(text, wstore.STALE_FM, "true")
+    else:
+        # 首次并入已入库页：用 _compose_page 产出并入稿骨架，再覆盖 candidates 行
+        # （_compose_page 的 ids 是裸 id，这里改成 copy 引用）
+        group = {"cand_ids": added, "title": str(dst_fm.get("title") or target),
+                 "domain": str(dst_fm.get("domain") or ""), "tags": [], "slug": write_slug}
+        cands_by_id = {c.id: c for c in IngestCandidate.objects.filter(id__in=added)}
+        # 传 compose_old：并入稿的 sources/facts/title 要含目标页原有的，不只是本次候选
+        text, _slug, _drop, err = _compose_page(group, cands_by_id, "", compose_old)
+        if err or not text:
+            return False, err or "并入稿骨架生成失败"
+        text = wstore._set_fm_line(
+            text, "candidates",
+            "[" + ", ".join(str(r) for r in new_refs) + "]")
+        text = wstore._set_fm_line(text, "merges", target)
+        text = wstore._set_fm_line(
+            text, wstore.DRAFT_ID_FM, str(wstore.next_draft_id()))
+
+    ok, err = _write_drafts_atomic([(dst_path, text)])
+    if not ok:
+        log.error("候选复制写盘失败 %s → %s：%s", from_slug, to, err)
+        return False, err
+
+    good, why = wiki_loop._polish_one(write_slug)
+    wstore.log_append("copy-into", f".drafts/{write_slug}.md",
+                      f"{from_slug} 的候选 {'、'.join(str(i) for i in added)} "
+                      f"→ {to}（{target_kind}）· 复制件 {len(added)} 条 · "
+                      + ("结论已重编" if good else f"结论重编失败：{why}"))
+    if not good:
+        log.error("复制后结论重编失败 %s → %s：%s", from_slug, to, why)
+    return True, {"from": from_slug, "to": to, "target": write_slug,
+                  "draft": write_slug, "target_kind": target_kind,
+                  "copied": ids, "added": added,
+                  "polished": bool(good), "polish_err": "" if good else str(why)}
 
 
 def _page_slugs() -> set:

@@ -118,19 +118,26 @@ def trace_rows(ids: list) -> dict:
       数据源是 `IngestCandidate` 结构化字段，不是解析正文三块。
     ★ 幽灵候选（已丢弃 / 不存在）显式进 `unknown`，不静默漏掉一条 ——
       「溯源区没有」会被人当成「这页不含它」。
+    ★ 2026-11-30：`ids` 可是原始引用（`305-copy`），复制件按裸 id 查同一条候选，
+      并给 row 标 `is_copy=True`，模板据此显示「复制」角标。
     """
     live = live_candidates()
     # 局部导入：ingest 顶层不依赖 wiki_agent，这里只为复用那一个深链函数。
     from core.ingest import _link_for
     buckets = {k: [] for k, _ in TRACE_GROUPS}
     unknown = []
-    for i in ids or []:
-        c = live.get(i)
+    for ref in ids or []:
+        cid, role = wstore.parse_candidate_ref(ref)
+        if not cid:
+            unknown.append(ref)
+            continue
+        c = live.get(cid)
         if c is None:
-            unknown.append(i)
+            unknown.append(cid)
             continue
         row = {
-            "cand_id": i,
+            "cand_id": cid,
+            "is_copy": role == "copy",
             "claim": c.claim or "",
             "quote": c.quote or "",
             "source": f"{c.source_type}:{c.source_id}",
@@ -211,14 +218,18 @@ def read(scope: str, slug: str = "") -> dict:
         except OSError:
             return {"ok": False, "err": f"草稿不存在或读不到：{slug}"}
         fm, body = wstore.parse_front(text)
-        ids = wstore._cand_ids(fm)
+        # ★ 2026-11-30：candidates 返回**原始引用**（保 `305-copy` 后缀），让
+        #   polish 素材 / agent 看见哪些是复制件；明细与幽灵判定按**裸 id** 查
+        #   （复制件的裸 id 能查到同一条 IngestCandidate，内容不丢）。
+        refs = wstore._cand_refs(fm)
+        bare = wstore._cand_ids(fm)
         live = live_candidates()
         return {
             "ok": True, "scope": "draft", "slug": slug,
             "fm": fm, "body": body, "text": text,
-            "candidates": ids,
-            "candidate_detail": [_cand_detail(live[i]) for i in ids if i in live],
-            "unknown_candidates": [i for i in ids if i not in live],
+            "candidates": refs,
+            "candidate_detail": [_cand_detail(live[i]) for i in bare if i in live],
+            "unknown_candidates": [i for i in bare if i not in live],
             "body_stale": _is_stale(fm, body),
             "missing": wstore.missing_fm(fm),
             # ★ 第六步：替换稿要能让浮层说清「这是在改哪一页」，不能显示成新草稿。
@@ -239,12 +250,13 @@ def read(scope: str, slug: str = "") -> dict:
             pg = wstore.read_page(p.relative_to(wstore.root()).as_posix())
         if pg is None:
             return {"ok": False, "err": f"读不到已入库页：{slug}"}
-        ids = wstore._cand_ids(pg["fm"])
+        refs = wstore._cand_refs(pg["fm"])
+        bare = wstore._cand_ids(pg["fm"])
         live = live_candidates()
         return {
             "ok": True, "scope": "page", "slug": pg["slug"], "page": pg["page"],
-            "fm": pg["fm"], "body": pg["body"], "candidates": ids,
-            "candidate_detail": [_cand_detail(live[i]) for i in ids if i in live],
+            "fm": pg["fm"], "body": pg["body"], "candidates": refs,
+            "candidate_detail": [_cand_detail(live[i]) for i in bare if i in live],
         }
 
     if scope == "candidates":
@@ -435,15 +447,32 @@ def _mark_body_stale(text: str) -> str:
 
 
 # ---------------------------------------------------------------- 守卫 2
+def _bare_ids(ids) -> list:
+    """引用列表 → **裸 id** 列表（`305-copy` → 305，脏值跳过、保序）。
+
+    ★ 「忽略后缀」的唯一入口：守恒 / 幂等 / 幽灵判据都按裸 id 算 —— 复制件和
+      主编件在集合层面是同一条候选，按裸 id 归并后它们自动去重。
+      要看角色的地方（重复归属、写回保形）另用 `parse_candidate_ref`。
+    """
+    out = []
+    for r in ids or []:
+        cid, _role = wstore.parse_candidate_ref(r)
+        if cid:
+            out.append(cid)
+    return out
+
+
 def _check_candidates(planned: dict, before: dict, *, allow_shrink=False) -> str:
     """写盘**之前**校验候选一致性。返回空串 = 通过，否则是可直接显示的原因。
 
-    planned / before = `{slug: [cand_id, ...]}`（写盘后 / 写盘前的全部草稿页）。
+    planned / before = `{slug: [cand_ref, ...]}`（写盘后 / 写盘前的全部草稿页），
+    条目是 **frontmatter 里的原始引用**：`305`（主编件）或 `"305-copy"`（镜像）。
     三条判据：
-      1. 幽灵候选：声明的 id 不在「真实存在且未丢弃」的候选表里；
-      2. 重复归属：同一 id 出现在两页（拆页写一半会留下这种残局）；
-      3. 守恒：并集不增不减（`discard` 允许减少 —— 被丢的候选随退稿一并废弃，
-         见 `wstore.discard`；改判回待审才会再编）。
+      1. 幽灵候选：声明的裸 id 不在「真实存在且未丢弃」的候选表里；
+      2. 重复归属：同一裸 id 在**多页都是主编件**（拆页写一半会留下这种残局）；
+         `-copy` 镜像跨页是合法的「一候选多页」，不算重复；
+      3. 守恒：**裸 id** 并集不增不减（`discard` 允许减少 —— 被丢的候选随退稿一并
+         废弃，见 `wstore.discard`；改判回待审才会再编）。
     ★ 为什么在写盘前而不是写盘后回滚：文件系统没有跨文件事务，「先写完再发现
       少了候选」就已经产生了孤儿，只能靠日志补救。先在内存算完再落盘，拒写
       时一个字节都没动。
@@ -456,21 +485,25 @@ def _check_candidates(planned: dict, before: dict, *, allow_shrink=False) -> str
       两处「同形但不同域」的关系写在这里，省得后人以为漏了一处。
     """
     live = live_candidates()
-    ghost = sorted({i for ids in planned.values() for i in ids if i not in live})
+    ghost = sorted({i for ids in planned.values() for i in _bare_ids(ids)
+                    if i not in live})
     if ghost:
         return ("候选 %s 不存在或已丢弃，不能写进页面（幽灵候选）"
                 % "、".join(str(i) for i in ghost))
 
     seen, dup = builtins.set(), builtins.set()
     for ids in planned.values():
-        for i in ids:
-            (dup if i in seen else seen).add(i)
+        for r in ids or []:
+            cid, role = wstore.parse_candidate_ref(r)
+            if not cid or role:
+                continue                      # 镜像不参与「归属唯一」判据
+            (dup if cid in seen else seen).add(cid)
     if dup:
         return ("候选 %s 同时出现在多页（分组不能重复归属）"
                 % "、".join(str(i) for i in sorted(dup)))
 
-    b_all = [i for ids in before.values() for i in ids]
-    p_all = [i for ids in planned.values() for i in ids]
+    b_all = [i for ids in before.values() for i in _bare_ids(ids)]
+    p_all = [i for ids in planned.values() for i in _bare_ids(ids)]
     b_set, p_set = builtins.set(b_all), builtins.set(p_all)
     added, lost = p_set - b_set, b_set - p_set
     if added:
@@ -483,8 +516,59 @@ def _check_candidates(planned: dict, before: dict, *, allow_shrink=False) -> str
 
 
 def _snapshot() -> dict:
-    """操作前全部草稿页的 candidates。只读 `.drafts/*.md`，与 list_drafts 同口径。"""
-    return {d["slug"]: list(d["candidates"]) for d in wstore.list_drafts()}
+    """操作前全部草稿页的 candidates **原始引用**（保 `305-copy` 后缀）。
+
+    ★ 为什么给引用而不是裸 id（2026-11-30）：`3` 和 `3-copy` 在「候选集合」层面
+      是同一条候选，但**重复归属**判据要看角色 —— 一页主编 + 另一页镜像合法，
+      两页都是主编才是拆页残局。只传裸 id 会把合法共享误判成重复，症状很隐蔽：
+      一旦某份草稿带着复制件，任何**无关**的 set 都会红。
+    ★ 守恒 / 幂等仍按裸 id 算 —— `_check_candidates` 内部自己归一。调用方不要
+      预先转成 `_cand_ids`：转了角色就丢了，等于把上面这个问题请回来。
+    """
+    return {d["slug"]: list(d.get("refs") or d["candidates"])
+            for d in wstore.list_drafts()}
+
+
+def _refs_of_text(text: str) -> dict:
+    """frontmatter 文本 → `{裸 id: 原始引用}`（保住 `305-copy` 后缀）。
+
+    ★ `parse_front` 对「没有 frontmatter」是容忍的（返回 `{}`），这里只兜非字符串
+      入参 —— 取不到形态时退化成裸 id，调用方本来就是「搬引用」，不该因此失败。
+    """
+    try:
+        fm = wstore.parse_front(text or "")[0]
+    except (TypeError, AttributeError):
+        return {}
+    return _refs_of_fm(fm)
+
+
+def _refs_of_fm(fm: dict) -> dict:
+    out = {}
+    for ref in wstore._cand_refs(fm):
+        bare, role = wstore.parse_candidate_ref(ref)
+        if not bare:
+            continue
+        cur = out.get(bare)
+        if cur is None or (wstore.parse_candidate_ref(cur)[1] == "copy" and not role):
+            out[bare] = ref          # 同页撞形态时主编件优先（正常数据不该发生）
+    return out
+
+
+def _merge_forms(*maps: dict) -> dict:
+    """合成多份 `{裸 id: 原始引用}`：同一裸 id 形态冲突时**主编件优先**。
+
+    ★ 复制不能顶替主编身份：一页若有 `305`、另一页有 `305-copy`，合到一起时
+      必须留住 `305`，否则合并结果里这条候选变成「没有主编件」，下游
+      `promote_copy_on_removal` 会以为需要转正。
+    """
+    out = {}
+    for m in maps:
+        for bare, ref in (m or {}).items():
+            cur = out.get(bare)
+            if cur is None or (wstore.parse_candidate_ref(cur)[1] == "copy"
+                               and not wstore.parse_candidate_ref(ref)[1]):
+                out[bare] = ref
+    return out
 
 
 # ---------------------------------------------------------------- set
@@ -736,7 +820,7 @@ def _set_split(payload: dict, before: dict) -> tuple:
         return False, "move 为空，没有要挪的候选"
     if len(ids) != len(builtins.set(ids)):
         return False, f"move 里有重复 id：{ids}"
-    missing = [i for i in ids if i not in before[src]]
+    missing = [i for i in ids if i not in _bare_ids(before[src])]
     if missing:
         return False, (f"候选 %s 不在草稿 {src} 里，挪不了"
                        % "、".join(str(i) for i in missing))
@@ -752,50 +836,71 @@ def _set_split(payload: dict, before: dict) -> tuple:
 
     # 目标已存在 = 并入它（追加候选），不是覆盖 —— 覆盖等于静默删一页人的知识
     dst_exists = dst in before
-    new_src_ids = [i for i in before[src] if i not in builtins.set(ids)]
-    new_dst_ids = list(dict.fromkeys(
-        (before[dst] if dst_exists else []) + ids))
+    moved_set = builtins.set(ids)
+    # 留下的候选**原形照搬**：`305-copy` 不能洗成 `305`（否则复制件升格成主编）
+    new_src_refs = [r for r in before[src]
+                    if wstore.parse_candidate_ref(r)[0] not in moved_set]
+    # 目标：老页原有引用**一字不动**在前，本次搬来的在后（重复裸 id 以老页为准）。
+    # ★ 不能用「多来源合并、主编优先」那套：老页的 `305-copy` 若被换成 `305`，
+    #   而 305 的主编件还留在 src，就成了两页都主编。
+    dst_forms = _refs_of_fm({"candidates": before[src]})
+    new_dst_refs = list(before[dst]) if dst_exists else []
+    pos = {}
+    for k, r in enumerate(new_dst_refs):
+        pos.setdefault(wstore.parse_candidate_ref(r)[0], k)
+    for i in ids:
+        k = pos.get(i)
+        if k is not None:
+            # ★ 主编件搬进一个已经挂着它镜像的页：**镜像转正**。不转的话，
+            #   主编离开 src 之后这条候选在全局就没有主编件了（只剩镜像），
+            #   而同一页出现 `3` 和 `3-copy` 两个形态也没有意义。
+            if wstore.parse_candidate_ref(new_dst_refs[k])[1]:
+                new_dst_refs[k] = i
+            continue
+        new_dst_refs.append(dst_forms.get(i, i))
+        pos[i] = len(new_dst_refs) - 1
     planned = dict(before)
-    if new_src_ids:
-        planned[src] = new_src_ids
+    if new_src_refs:
+        planned[src] = new_src_refs
     else:
         # ★ 候选全移走 = 来源页不剩任何内容：归档而不是留一个缺 candidates 的
         #   空壳（2026-11-11 实测：空壳在浮层里报「缺 frontmatter 字段：
         #   candidates」、还占着草稿计数）。归档后它不在可用页清单里，
         #   dst 的 polish 引用它会被链接守卫拒掉，不会写出指向死页的引用。
         del planned[src]
-    planned[dst] = new_dst_ids
+    planned[dst] = new_dst_refs
     why = _check_candidates(planned, before)
     if why:
         return False, why
 
     # ---- 全通过才落盘：先在内存备好全部内容，再原子替换
+    # ★ 写回的 candidates 用上面算好的 refs（保 `-copy` 后缀），不拿裸 id 重拼。
     writes = []
-    if new_src_ids:
+    if new_src_refs:
         src_text = _draft_path(src).read_text(encoding="utf-8")
         writes.append((_draft_path(src),
                        _mark_body_stale(_rewrite_fm(
-                           src_text, {"candidates": new_src_ids}))))
+                           src_text, {"candidates": new_src_refs}))))
     if dst_exists:
         dst_text = _draft_path(dst).read_text(encoding="utf-8")
         writes.append((_draft_path(dst),
                        _mark_body_stale(_rewrite_fm(
-                           dst_text, {"candidates": new_dst_ids}))))
+                           dst_text, {"candidates": new_dst_refs}))))
     else:
-        all_cands = [live[i] for i in new_dst_ids if i in live]
+        all_cands = [live[i] for i in _bare_ids(new_dst_refs) if i in live]
         writes.append((_draft_path(dst),
                        _new_page_text(all_cands, title=title, domain=domain,
-                                      candidates=new_dst_ids)))
+                                      candidates=new_dst_refs)))
     # ★ polish 顺序契约（2026-11-11 用户拍板）：先重编「候选减少的」页，再重编
     #   「候选新增的」页 —— body_stale 排 src 在前。顺序反了时，dst 的 polish
     #   会引用**还没收缩**的 src 旧正文，引用跟着旧内容乱掉。src 已归档的
     #   情况只有 dst 需要重编（可用页清单里没有 src，引用自然被拒）。
     return _commit_writes(
         writes, "candidates",
-        f"{src} → {dst}" + ("" if new_src_ids else "（来源候选清空，已归档）"),
-        archive=[] if new_src_ids else [src],
+        f"{src} → {dst}" + ("" if new_src_refs else "（来源候选清空，已归档）"),
+        archive=[] if new_src_refs else [src],
         archive_reason="候选全部移出，自动归档",
-        body_stale=([src] if new_src_ids else []) + ([dst] if dst_exists else []))
+        body_stale=([src] if new_src_refs else []) + ([dst] if dst_exists else []))
 
 
 def _set_merge(payload: dict, before: dict) -> tuple:
@@ -838,7 +943,11 @@ def _set_merge(payload: dict, before: dict) -> tuple:
                                "不可判定；请分两步合并")
             direction[key] = val
 
-    ids = list(dict.fromkeys(i for p in pages for i in before[p]))
+    # ★ 裸 id 决定**顺序与去重**（守恒/幂等按它算）；形态用「多来源合并、主编件
+    #   优先」—— 结果页一页只能留一个形态，留主编件才不会把候选洗成「无主编」。
+    ids = list(dict.fromkeys(i for p in pages for i in _bare_ids(before[p])))
+    forms = _merge_forms(*[_refs_of_fm({"candidates": before[p]}) for p in pages])
+    refs = [forms.get(i, i) for i in ids]
     live = live_candidates()
     dst_fm = fms.get(dst) or {}
     title = str(payload.get("title") or dst_fm.get("title")
@@ -864,7 +973,7 @@ def _set_merge(payload: dict, before: dict) -> tuple:
     tags = tags[:8]
 
     planned = {k: v for k, v in before.items() if k not in pages}
-    planned[dst] = ids
+    planned[dst] = refs
     why = _check_candidates(planned, before)
     if why:
         return False, why
@@ -876,7 +985,7 @@ def _set_merge(payload: dict, before: dict) -> tuple:
                           for s in (fms[p].get("sources") or []) if str(s).strip()})
         text = _mark_body_stale(_rewrite_fm(
             _draft_path(dst).read_text(encoding="utf-8"),
-            {"candidates": ids,
+            {"candidates": refs,
              "sources": "[" + ", ".join(sources) + "]",
              "title": title, "tags": tags,
              "updated": timezone.localdate().isoformat()}))
@@ -884,7 +993,7 @@ def _set_merge(payload: dict, before: dict) -> tuple:
     else:
         text = _new_page_text([live[i] for i in ids if i in live],
                               title=title, domain=domain, tags=tags,
-                              candidates=ids)
+                              candidates=refs)
         body_stale = []
     for key, val in direction.items():
         text = wstore._set_fm_line(text, key, val)
@@ -1192,7 +1301,11 @@ def apply_retire_action(slug: str, cand_id, action: str, target: str = "",
                 #   commit 会把它当「新建一页」并撞「替换目标位置已存在另一页」。
                 dt = wstore._set_fm_line(dt, "edits", want)
             dt = wstore._set_fm_line(dt, "retire_from", st["target"])
-            dt = _mark_body_stale(_rewrite_fm(dt, {"candidates": ids}))
+            # ★ 搬迁也是「搬引用」：目标稿原有的复制件保后缀；被搬来的这条
+            #   沿用它在待删页里的形态（那边是 `-copy` 就还是 `-copy`）。
+            forms = _merge_forms(_refs_of_text(dt), _refs_of_text(st["text"]))
+            dt = _mark_body_stale(_rewrite_fm(
+                dt, {"candidates": [forms.get(i, i) for i in ids]}))
             writes.append((dp, dt))
             note = f"候选 {cand_id} 留 → .drafts/{want}.md"
     elif action == "retire":
@@ -1207,7 +1320,9 @@ def apply_retire_action(slug: str, cand_id, action: str, target: str = "",
         ids = [i for i in wstore._cand_ids(wstore.parse_front(dt)[0])
                if i != cand_id]
         if ids:
-            dt = _mark_body_stale(_rewrite_fm(dt, {"candidates": ids}))
+            forms = _refs_of_text(dt)
+            dt = _mark_body_stale(_rewrite_fm(
+                dt, {"candidates": [forms.get(i, i) for i in ids]}))
             writes.append((dp, dt))
         else:
             # ★ 搬迁稿空了就归档，不留一份「覆盖别人页却什么都没改」的无用稿。

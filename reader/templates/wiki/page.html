@@ -107,7 +107,7 @@
       <div class="cand-head"><b>{{ r.claim }}</b></div>
       {% if r.quote %}<blockquote class="cand-quote">{{ r.quote }}</blockquote>{% endif %}
       <div class="cand-actions">
-        <span class="meta">#{{ r.cand_id }} · {{ r.published_at|default:"发布时间未知" }} · {{ r.source }}</span>
+        <span class="meta">#{{ r.cand_id }}{% if r.is_copy %} <span class="copy-badge">复制</span>{% endif %} · {{ r.published_at|default:"发布时间未知" }} · {{ r.source }}</span>
         {% if r.link %}<a class="btn" href="{{ r.link }}">看原文</a>{% endif %}
       </div>
     </article>

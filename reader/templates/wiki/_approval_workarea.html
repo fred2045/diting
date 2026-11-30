@@ -76,7 +76,7 @@
     提交入库后覆盖它。旧版会备份到 <code>.drafts/.merged/</code>，不会丢。
     {% if not merge_page %}<b>目标页现在读不到</b>，提交会被拒（先确认它还在）。{% endif %}
     {% if merge_new_n or merge_hist_n %}
-      <br>本批<b>新增 {{ merge_new_n }}</b> 条候选，另含该页已有的 <b>{{ merge_hist_n }}</b> 条历史候选（已标「新增」徽标）。
+      <br>本批<b>新增 {{ merge_new_n }}</b> 条候选{% if copy_n %}（其中 <b>{{ copy_n }}</b> 条是复制件，标「复制」——判断的主编在别处，本页只是镜像）{% endif %}，另含该页已有的 <b>{{ merge_hist_n }}</b> 条历史候选；只有新增的会标「新增」徽标。
     {% endif %}
   </div>
   {% if diff %}
@@ -333,6 +333,12 @@
         <div class="cand-head">
           <b>#{{ c.cand_id }} · {{ c.claim }}</b>
           {% if c.is_new %}<span class="badge-new">新增</span>{% endif %}
+          {% comment %}
+          ★ 复制件（2026-11-30）：同一条候选被 `copy_into` 镜像到本页时，真值仍
+            留在主编页（`305` = 主编件、`305-copy` = 镜像）。这里必须**看得见**，
+            否则「本页新增一条判断」和「本页借了一条别人的判断」读起来一样。
+          {% endcomment %}
+          {% if c.is_copy %}<span class="copy-badge" title="复制件：这条判断的主编页在别处，这里是镜像引用">复制</span>{% endif %}
           <span class="meta">{{ c.group_label }}</span>
         </div>
         <blockquote class="cand-quote">{{ c.quote }}</blockquote>

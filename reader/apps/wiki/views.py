@@ -367,7 +367,7 @@ def page(request):
         # ★ 正文为空 = 结论还没重编成功：明确说出来，不藏进 details、不白屏。
         body = pg["body"] or ""
         legacy = wstore.is_legacy_body(body)
-        cand_ids = wstore._cand_ids(pg["fm"])
+        cand_ids = wstore._cand_refs(pg["fm"])   # 原始引用（保 -copy 后缀，溯源区标「复制」）
         # ★ 内链可点（2026-11-11）：`[[slug]]` 原来只是字面文本，点不动。
         #   解析器一次建表，新页 / 老页回退两支共用一个；没解析上的目标留成
         #   带说明的 span，绝不做成 404 死链，并由面板给一句可见文字说明。
@@ -548,17 +548,26 @@ def _approval_workarea_ctx(slug: str) -> dict:
     # ★ 候选新旧拆分：以「被覆盖页当前 candidates」为历史真值，草稿里不在此列的
     #   即本次新增。复用 frontmatter 的 candidates（页面即分组的唯一真值），不引入
     #   第二套口径（与第十步守恒守卫同源）。
+    # ★★ 2026-11-30：`info["candidates"]` 现在是**原始引用**（复制件是 `"463-copy"`
+    #   字符串），直接拿它做集合差，会把 `"463-copy"` 当成「另一个新候选」，
+    #   而候选卡的 `cand_id` 是裸 int 463 —— 交集永远空，`is_new` 恒 False。
+    #   症状正是用户实测的「复制进《AI数学》的那条既不高亮、也没有复制标记」。
+    #   判据拆成两件事、都按裸 id：新旧用 `_cand_ids`（复制件并入裸 id）；
+    #   「是不是复制件」由 `copy_cand_ids` 单独回答，**与是否有 merges 目标无关**
+    #   （复制到待审批草稿时没有 target_page，标记同样要能画出来）。
     new_cand_ids = set()
     merge_new_n = 0
     merge_hist_n = 0
+    draft_bare = set(wstore._cand_ids(info.get("fm") or {}))
+    copy_ids = set(wstore.copy_cand_ids(info.get("fm") or {}))
     if target_page is not None:
         old_ids = set(wstore._cand_ids(target_page.get("fm") or {}))
-        draft_ids = list(info.get("candidates") or [])
-        new_cand_ids = set(draft_ids) - old_ids
+        new_cand_ids = draft_bare - old_ids
         merge_new_n = len(new_cand_ids)
-        merge_hist_n = len(set(draft_ids) & old_ids)
+        merge_hist_n = len(draft_bare & old_ids)
     for c in detail:
         c["is_new"] = c["cand_id"] in new_cand_ids
+        c["is_copy"] = c["cand_id"] in copy_ids
     # ★ 可能相关的已入库页（2026-11-11）：模型推荐 + 带指纹的缓存，结果在
     #   `meta/related.json`。这里**只读缓存**（纯文件 IO、零 LLM、零 DB）——
     #   本函数有 13 个调用点，含审批对话后的 OOB 刷新，任何一次渲染起模型
@@ -641,6 +650,10 @@ def _approval_workarea_ctx(slug: str) -> dict:
         #   审批者一眼知道这批真正新来几条（否则并入一个候选很多的页时一堆不分新旧）。
         "merge_new_n": merge_new_n,
         "merge_hist_n": merge_hist_n,
+        # ★ 复制件数（2026-11-30）：`copy_into` 让并入稿里出现 `463-copy` 这类镜像，
+        #   「新增 1」说不清它是新判断还是借来的判断 —— 单独给出条数，模板据此
+        #   在提示行里点名「其中 N 条是复制件」，与卡片上的「复制」角标同口径。
+        "copy_n": len(copy_ids),
         "merge_page": merge_page,
         "diff": diff,
         "n_del": sum(1 for x in diff if x["kind"] == "del"),
@@ -1036,7 +1049,7 @@ def _approval_chat_ctx(err: str = "", selected_slug: str = None) -> dict:
 #: ★ 2026-11-13 补 `merge_into`：它生成/更新一份并入稿、并把源稿整份归档，
 #:   却不是 `set`；只认 set 会让「一句话并入已入库页」成功落盘、界面却什么都
 #:   没变 ——「自动卷入审批」必须看得见。收成一处，别在调用点再写一遍。
-PANEL_WRITE_TOOLS = frozenset(("set", "merge_into"))
+PANEL_WRITE_TOOLS = frozenset(("set", "merge_into", "copy_into"))
 
 
 def _set_succeeded(res: dict) -> bool:
@@ -1123,7 +1136,8 @@ def _approval_chat_result_html(request, res, selected_slug: str) -> str:
     # ★ 结果草稿不一定叫 `<to>`：已有并入稿可能是旧版「原地改判」留下的源稿名
     #   （2026-11-13），所以认 payload 的 `draft`，`to` 只作旧形状兜底。
     for act in res.get("actions") or []:
-        if act.get("tool") != "merge_into" or not act.get("ok"):
+        # copy_into 同理：选中切到目标稿，当场看见复制件（源稿保留不动）。
+        if act.get("tool") not in ("merge_into", "copy_into") or not act.get("ok"):
             continue
         payload = act.get("result")
         if isinstance(payload, dict):

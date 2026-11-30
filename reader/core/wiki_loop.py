@@ -41,7 +41,7 @@ MAX_TURNS = 6
 #: 工具白名单（守卫 1）。read/set 与 wiki_agent 的函数同名，polish 是本模块
 #: 自己的（重新生成结论正文，2026-11-11 前没有它，模型靠伪造 set(candidates)
 #: 触发重编，把真页归档了）。
-ALLOWED_TOOLS = frozenset(("read", "set", "polish", "merge_into"))
+ALLOWED_TOOLS = frozenset(("read", "set", "polish", "merge_into", "copy_into"))
 #: loop 对话记账 kind（已在 POOL_WIKI 内）。
 KIND_CHAT = "wiki_chat"
 #: polish 重编复用 `wiki_compile`：不新增 LlmUsage.KINDS choice ⇒ 不触发
@@ -145,7 +145,33 @@ MERGE_INTO_TOOL = {
     },
 }
 
-TOOLS = [READ_TOOL, SET_TOOL, POLISH_TOOL, MERGE_INTO_TOOL]
+COPY_INTO_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "copy_into",
+        "description": "把草稿里的**指定候选**复制到另一页：源稿保留这些候选（与 merge_into 的移动不同），"
+                       "目标页得到带 `-copy` 后缀的镜像引用，真值仍归源页。"
+                       "目标可以是待审批草稿（`D5` 或 slug）或已入库页（slug / 精确标题）。"
+                       "目标页会自动重编结论，源稿不动。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "from": {"type": "string",
+                         "description": "源草稿 slug；省略时用工作台当前选中的草稿"},
+                "cand_ids": {
+                    "type": "array", "items": {"type": "integer"},
+                    "description": "要复制的候选 id 列表，如 [217]。必须都在这份草稿里",
+                },
+                "to": {"type": "string",
+                       "description": "目标：草稿用 D<编号>（如 D5）或 slug；"
+                                      "已入库页用 slug 或精确标题（如「AI泡沫」）"},
+            },
+            "required": ["cand_ids", "to"],
+        },
+    },
+}
+
+TOOLS = [READ_TOOL, SET_TOOL, POLISH_TOOL, MERGE_INTO_TOOL, COPY_INTO_TOOL]
 
 # ★ 只写「要做什么」，不写「不要/禁止做什么」（项目提示词铁律）。
 SYSTEM = """你是「谛听」wiki 的审批助手。当前工作台是 `.drafts/` 里的一批草稿，
@@ -162,13 +188,18 @@ SYSTEM = """你是「谛听」wiki 的审批助手。当前工作台是 `.drafts
   覆盖那页；同一目标已有并入稿时就追加候选，不会再生成第二份。
   我说「#217 并入 AI泡沫」「把某条候选放进已入库页」时用它 —— 这一步会
   重编两份结论，告诉我写进了哪份草稿、源页还剩几条候选。
+- `copy_into`：把草稿里的候选**复制**到另一页，源稿保留。我说「复制 #217 到《AI泡沫》」
+  「把 #5 复制到 D3」「这条也放进 X 页（但原来的还留着）」时用它。给 `from`（源草稿，
+  省略即当前选中）、`cand_ids`、`to`（草稿用 D3 / slug，已入库页用 slug / 精确标题）。
+  目标页得到 `217-copy` 这样的镜像引用，真值仍归源页 —— 与 merge_into（移动，源稿删掉）
+  不同。目标页会重编结论，源稿不动。
 - `polish`：只重新生成某页草稿的结论正文（分组不变）。我说「重新 polish / 重编 /
   润色」某页时用它；它不接受候选变化，候选有变化才用 set。
 
 工作方式：先用 read 看清当前分组和候选，再按我的要求用 set 调整草稿分组、
-用 merge_into 处理「并入已入库页」；返回会告诉你成功写了哪些页、哪些正文
-待重编，或被拒的具体原因。每轮可以调一个或多个工具；把要办的事都办完后，
-用一句话回复我你做了什么。中文、先结论后依据、简洁。
+用 merge_into 处理「移动并入已入库页」、用 copy_into 处理「复制到另一页（源稿保留）」；
+返回会告诉你成功写了哪些页、哪些正文待重编，或被拒的具体原因。每轮可以调一个或多个
+工具；把要办的事都办完后，用一句话回复我你做了什么。中文、先结论后依据、简洁。
 
 ★ 当前选中的草稿在 briefing 里标了「← 当前选中」。我没指定哪页时，默认就是
 改这页；不要猜、不要列一堆候选页让我选。
@@ -492,6 +523,20 @@ def _exec_tool(tc: dict, actions: list, *, selected_slug: str = None) -> dict:
                         "repolished": (payload.get("polished") or []) if ok else []})
         return {"ok": ok, "result": payload}
 
+    if name == "copy_into":
+        # ★ 落点在 core 层，视图/loop 都不复制「目标是不是草稿/已入库页」的判据。
+        from core import ingest
+        src = str(args.get("from") or "").strip() or (selected_slug or "")
+        ok, payload = ingest.copy_candidates_to_page(
+            src, args.get("cand_ids") or [], str(args.get("to") or "").strip())
+        logged = dict(args)
+        logged["from"] = src
+        actions.append({"tool": "copy_into", "args": logged, "ok": ok,
+                        "result": payload,
+                        "repolished": (payload.get("polished") and
+                                       [payload.get("draft")]) if ok else []})
+        return {"ok": ok, "result": payload}
+
     if name == "read":
         res = wa.read(str(args.get("scope") or ""), str(args.get("slug") or ""))
         actions.append({"tool": "read", "args": args, "ok": bool(res.get("ok")),
@@ -580,6 +625,21 @@ def _action_lines(actions: list) -> str:
                 if res.get("polish_failed"):
                     lines.append("  · 结论重编未完成：%s（草稿仍带待重编标记）"
                                  % "；".join(res["polish_failed"]))
+        elif a["tool"] == "copy_into":
+            ar, res = a["args"], a.get("result")
+            line = ("- copy_into(#%s：%s → %s) → %s" % (
+                "、".join(str(i) for i in (ar.get("cand_ids") or [])),
+                ar.get("from") or "", ar.get("to") or "",
+                "成功" if a["ok"] else "被拒"))
+            if not a["ok"] and res:
+                line += "：" + str(res)[:160]
+            lines.append(line)
+            if a["ok"] and isinstance(res, dict):
+                lines.append("  · 目标 .drafts/%s 得到 %d 条复制件（源稿保留）；"
+                             "重编 %s" % (
+                                 res.get("draft") or "",
+                                 len(res.get("added") or []),
+                                 "完成" if res.get("polished") else "未完成"))
         else:
             lines.append(f"- 未知工具 {a['tool']} → 已忽略")
     return "\n".join(lines)
@@ -594,6 +654,10 @@ def _log_note(q: str, actions: list) -> str:
     if mi:
         bits.append("merge_into %d/%d 成功"
                     % (sum(1 for a in mi if a["ok"]), len(mi)))
+    ci = [a for a in actions if a["tool"] == "copy_into"]
+    if ci:
+        bits.append("copy_into %d/%d 成功"
+                    % (sum(1 for a in ci if a["ok"]), len(ci)))
     if repolished:
         bits.append("结论重编：" + "、".join(repolished))
     return "；".join(bits)
