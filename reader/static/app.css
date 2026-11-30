@@ -101,6 +101,21 @@ ul.children { list-style: none; margin: 0; padding-left: 16px; }
 /* 异常标记：三角形内嵌感叹号。尺寸贴近 favicon（16px）但略小，不抢标题的视线 */
 .warn-icon { display: block; width: 13px; height: 13px; }
 
+/* 暂停刷新标记（Miniflux "Do not refresh this feed"）。刻意做得低调：muted 色调，
+   放在 favicon 与标题之后、异常图标之前，不抢未读数与警告的视觉权重。 */
+.pause {
+  flex: 0 0 auto;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1;
+  cursor: help;
+  user-select: none;
+  opacity: .85;
+}
+/* 暂停的 feed 标题变灰：一眼看出它不再更新，同时整行仍在树里可点开看历史 */
+.node.feed.is-paused > .node-row > a { color: var(--muted); }
+.node.feed.is-paused > .node-row > .favicon { opacity: .55; }
+
 /* 快速刷新已开启（M6） */
 .fast {
   flex: 0 0 auto;

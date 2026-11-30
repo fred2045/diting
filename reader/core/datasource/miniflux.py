@@ -214,6 +214,7 @@ class MinifluxDataSource(DataSource):
                     error_msg=health["error_msg"],
                     last_success=health["last_success"],
                     icon_url=f"/icon/{f['id']}",
+                    disabled=bool(f.get("disabled")),
                 )
             )
 
@@ -420,6 +421,19 @@ class MinifluxDataSource(DataSource):
         #    失败（实测过 `read timeout=30` 而源站其实抓到了内容、
         #    parsing_error_count 仍为 0 的情况）。
         self._put(f"/v1/feeds/{int(feed_id)}/refresh", timeout=120)
+        self._invalidate()
+        return True
+
+    def set_feed_disabled(self, feed_id, disabled: bool) -> bool:
+        """暂停 / 恢复该 feed 的定时刷新（Miniflux 网页版 "Do not refresh this feed"）。
+
+        ★ 对应 `PUT /v1/feeds/{id}` 的 `disabled` 字段（布尔，见 updateFeedHandler）。
+          只有这一个字段要改：与 rename_feed（只改 title）、move_feed_category
+          （只改 category_id）各自独立，互不覆盖。
+        ★ 注意：`updateFeedHandler` 会 `ResetErrorCounter()` —— 切换这一笔会顺带
+          清零 `parsing_error_count`（与 move_feed_category 相同的已知代价）。
+        """
+        self._put(f"/v1/feeds/{int(feed_id)}", {"disabled": bool(disabled)})
         self._invalidate()
         return True
 

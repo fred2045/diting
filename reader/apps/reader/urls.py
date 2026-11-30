@@ -26,6 +26,7 @@ urlpatterns = [
     path("tree/category/delete", treeviews.category_delete, name="tree_category_delete"),
     path("tree/feed/create", treeviews.feed_create, name="tree_feed_create"),
     path("tree/feed/rename", treeviews.feed_rename, name="tree_feed_rename"),
+    path("tree/feed/pause", treeviews.feed_pause, name="tree_feed_pause"),
     path("tree/feed/delete", treeviews.feed_delete, name="tree_feed_delete"),
     path("tree/feed/move", treeviews.feed_move, name="tree_feed_move"),
     # ★ 拖动重排（分类 / 目录 / feed 三层同一套：整层顺序落库）

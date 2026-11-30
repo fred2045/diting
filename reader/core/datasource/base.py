@@ -16,6 +16,9 @@ class FeedNode:
     error_msg: str = ""
     last_success: Optional[datetime] = None
     icon_url: str = ""
+    # ★ Miniflux 的「暂停刷新」（`disabled` 字段，即网页版 "Do not refresh this feed"）。
+    #   暂停后 Miniflux 不再定时抓取；树上加标记 + 标题变灰，右键可恢复。
+    disabled: bool = False
     # ★ 分级判据是否已配置（自己写的，或从分类继承的）—— 树上给一个 L 标记。
     #   由视图层 annotate（数据源不该知道分级配置），默认 False = 走零成本默认路径。
     has_cfg: bool = False

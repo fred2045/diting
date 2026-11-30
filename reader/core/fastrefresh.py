@@ -29,6 +29,20 @@ from core.models import FeedOverride
 log = logging.getLogger(__name__)
 
 
+def _paused_ids(ds) -> set:
+    """当前暂停刷新的 feed id 集合（Miniflux `disabled`）。
+
+    ★ 与日报 refresh_stale 同一口径：都从 list_tree 的 FeedNode.disabled 取
+      （数据源那一层已从 Miniflux 带出）。取不到就当没有，不拖垮定时刷新。
+    """
+    try:
+        return {f.id for cat in ds.list_tree() for f in cat.feeds
+                if getattr(f, "disabled", False)}
+    except Exception as exc:  # noqa: BLE001
+        log.warning("快速刷新读取暂停状态失败（按无暂停处理）：%s", exc)
+        return set()
+
+
 def due_feeds(now=None):
     """到点该刷的 FeedOverride 列表。"""
     now = now or timezone.now()
@@ -52,8 +66,16 @@ def tick():
         return {"due": 0, "ok": 0, "failed": 0}
 
     ds = get_datasource()
-    ok, failed = 0, 0
+    # ★★ 暂停刷新（Miniflux `disabled`）的源不自动打：用户点了"暂停"就是不想
+    #   再抓它（尤其失效源继续请求会加重风控/封号）。手动「立即刷新」走
+    #   refresh_now，不受此限制。取树失败时按"没暂停"处理，别拖垮整轮定时刷新。
+    paused_ids = _paused_ids(ds)
+    ok, failed, paused = 0, 0, 0
     for o in due:
+        if o.feed_id in paused_ids:
+            paused += 1
+            log.debug("快速刷新跳过暂停源 feed %s", o.feed_id)
+            continue
         # ★ 先落 last_fast_at 再刷新：失败也要等满一个周期，避免打爆有 WAF 的源
         o.last_fast_at = timezone.now()
         try:
@@ -66,7 +88,7 @@ def tick():
             failed += 1
             log.warning("快速刷新 feed %s 失败：%s", o.feed_id, exc)
         o.save(update_fields=["last_fast_at", "last_error"])
-    return {"due": len(due), "ok": ok, "failed": failed}
+    return {"due": len(due), "ok": ok, "failed": failed, "paused": paused}
 
 
 def refresh_now(feed_id: int) -> dict:

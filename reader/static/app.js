@@ -223,8 +223,18 @@
         items.push({ label: "查看 prompt", act: "prompt", scope: scope });
       }
 
+      /* feed 级菜单的 id：下面多个动作（暂停/分组/重命名）都要用。
+         ★ 必须在构造菜单项**之前**赋值 —— 之前漏传 feed 导致暂停/恢复报「缺 feed_id」。 */
+      var feedId = scope.split(":")[1];
+
       // ★ 立即刷新与快速刷新开关**解耦**：没开启快速刷新的源也能手动刷一次
       items.push({ label: "立即刷新", act: "refresh", scope: scope });
+
+      // ★ 暂停 / 恢复刷新（Miniflux "Do not refresh this feed"）。暂停后
+      //   该源不再被定时抓取；树上加 ⏸ 标记 + 标题变灰，右键可恢复。
+      var paused = node.getAttribute("data-disabled") === "1";
+      items.push({ label: paused ? "恢复刷新" : "暂停刷新",
+                   act: paused ? "feed-resume" : "feed-pause", scope: scope, feed: feedId });
 
       // ★ 快速刷新只在 feed 级：关掉时就叫「开启」，开着就叫「关闭」
       var fastOn = !!node.querySelector(".fast");
@@ -237,7 +247,6 @@
                    act: trOn ? "tr-off" : "tr-on", scope: scope });
 
       /* ---- 分组移动（右键与拖动同一条路）---- */
-      var feedId = scope.split(":")[1];
       var raw = node.getAttribute("data-group") || "";
       var cur = raw === "0" ? "" : raw;            // data-group="0" = 未分组
       var groups = siblingGroups(node);
@@ -639,6 +648,17 @@
     /* ---------------- feed 重命名 / 删除（写 Miniflux，不可逆）----------------
        ★ 删除前把后果说全：Miniflux 会连这个源的**全部条目**一起删，不是"取消
          订阅但留历史"。只写"确定删除吗"等于没说。 */
+    } else if (item.act === "feed-pause" || item.act === "feed-resume") {
+      var disable = item.act === "feed-pause";
+      postForm("/tree/feed/pause", { feed_id: item.feed, disabled: disable ? "1" : "0" })
+        .then(function (r) {
+          if (!r.ok) { window.toast("操作失败：" + (r.error || "未知错误"), 6000); return; }
+          window.toast(r.detail || (disable ? "已暂停刷新" : "已恢复刷新"), 2000);
+          // 树上标记 / 变灰要重绘，直接 reload 最稳（与重命名一致）
+          setTimeout(function () { location.reload(); }, 400);
+        }).catch(function () {
+          window.toast("请求失败，请重试", 6000);
+        });
     } else if (item.act === "feed-rename") {
       var fnew = prompt("重命名订阅源", item.title || "");
       if (!fnew || fnew === item.title) return;

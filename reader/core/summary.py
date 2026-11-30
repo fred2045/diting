@@ -1120,14 +1120,23 @@ def refresh_stale(nodes: dict, end, *, max_feeds: int = None,
     ★ 有界并发（默认 4），每个 worker 用自己的 `MinifluxDataSource`
       （`requests.Session` 非线程安全）；返回 `stale_*` / `retry_*` 分开计数，
       日报只展示 `stale_*`，`retry_*` 只进日志。
+    ★★ 暂停刷新（Miniflux `disabled`，即网页版 "Do not refresh this feed"）的源
+       **完全不参与**：日报前的补救刷新是自动行为，不能违背用户"暂停"的意图 ——
+       实测 twitter 403 那批源继续打只会加重风控/封号风险。暂停源连 retry_pool
+       也不进（那里是"顺手重试清红字"，同样是自动打源）。
+       `node` 就是 FeedNode，`disabled` 由 list_tree 从 Miniflux 带出来；
+       手动「立即刷新」不受此限制（那是用户主动意图，见 refreshjob）。
     """
-    stale = [n for n in nodes.values() if n.last_success is None or n.last_success < end]
+    active_nodes = [n for n in nodes.values() if not getattr(n, "disabled", False)]
+    paused_ids = {n.id for n in nodes.values() if getattr(n, "disabled", False)}
+
+    stale = [n for n in active_nodes if n.last_success is None or n.last_success < end]
     stale.sort(key=lambda n: n.last_success or datetime.min.replace(tzinfo=timezone.utc))
     stale_ids = {n.id for n in stale}
 
     retry_pool = []
     if getattr(settings, "SUMMARY_RETRY_TRANSIENT_ERRORS", True):
-        for node in nodes.values():
+        for node in active_nodes:
             if node.id in stale_ids or not node.has_error:
                 continue
             # 窗口内还没成功过的已经在 stale 里；这里只处理窗口后的瞬时错误
@@ -1155,6 +1164,8 @@ def refresh_stale(nodes: dict, end, *, max_feeds: int = None,
                     + len(retry_pool) - len(retry_targets)),
         "stale_skipped": len(stale) - len(stale_targets),
         "retry_skipped": len(retry_pool) - len(retry_targets),
+        "paused_skipped": len(paused_ids),   # 暂停源：根本没进候选，单独记一笔便于核对
+        "paused_ids": sorted(paused_ids),
         "refreshed": [], "failed": [], "elapsed_sec": 0.0,
     }
     if not targets:
@@ -1204,12 +1215,12 @@ def refresh_stale(nodes: dict, end, *, max_feeds: int = None,
     out["failed"].sort(key=lambda x: x["feed_id"])
     log.info("补救刷新：窗口缺口 %s（尝试 %s 成功 %s 失败 %s，跳过 %s）｜"
              "窗口后瞬时错误 %s（尝试 %s 成功 %s 失败 %s，跳过 %s）"
-             "｜并发 %s 耗时 %.0fs",
+             "｜暂停未刷 %s｜并发 %s 耗时 %.0fs",
              out["stale_candidates"], out["stale_tried"], out["stale_ok"],
              out["stale_fail"], out["stale_skipped"],
              out["retry_candidates"], out["retry_tried"], out["retry_ok"],
              out["retry_fail"], out["retry_skipped"],
-             worker_n, out["elapsed_sec"])
+             out["paused_skipped"], worker_n, out["elapsed_sec"])
     return out
 
 

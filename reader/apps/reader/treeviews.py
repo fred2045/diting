@@ -211,6 +211,38 @@ def feed_rename(request):
 
 
 @require_POST
+def feed_pause(request):
+    """暂停 / 恢复该 feed 的定时刷新（Miniflux 网页版 "Do not refresh this feed"）。
+
+    ★ 参数 `disabled` = 1 暂停、0 恢复。对应 PUT /v1/feeds/{id} 的 `disabled` 字段。
+    ★ 代价：Miniflux 的 updateFeedHandler 会 `ResetErrorCounter()`，切换会顺带
+      清零 parsing_error_count（与 move_feed_category 相同的已知行为）。
+    """
+    fid = _int_param(request, "feed_id")
+    disabled = (request.POST.get("disabled") or "1") == "1"
+    if not fid:
+        return _err("缺 feed_id")
+
+    try:
+        tree = treekit.tree()
+    except Exception as exc:  # noqa: BLE001
+        return _err(f"取订阅树失败：{exc}", 502)
+    node = next((f for c in tree for f in c.feeds if f.id == fid), None)
+    if node is None:
+        return _err("这个源不在当前树里（可能已被删除）", 404)
+
+    try:
+        get_datasource().set_feed_disabled(fid, disabled)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("切换 feed %s 暂停状态失败：%s", fid, exc)
+        return _err(f"操作失败：{_upstream_error(exc)}", 502)
+
+    action = "暂停刷新" if disabled else "恢复刷新"
+    log.info("%s feed id=%s title=%s", action, fid, node.title)
+    return _ok(action, feed_id=fid, disabled=disabled, title=node.title)
+
+
+@require_POST
 def feed_delete(request):
     """删除订阅（**不可逆**：Miniflux 会连这个源的全部条目一起删）。
 
