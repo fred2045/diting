@@ -1668,6 +1668,11 @@
      ★ 有 ?msg= 深链待定位时调用方必须跳过（滚底会把精确跳到那条的动作覆盖掉）。 */
   function wcScrollBottom(box) {
     if (!box) return;
+    /* ★ 正在选字划线时不滚（2026-12-01）：流式回答逐字更新/收尾时会反复把
+       浮窗滚到底，用户选中某段回答文字准备划线时，选区会被拽飞、toolbar 错位，
+       看起来像"页面突然滚了一下"。选中有非空文字就跳过本次滚底，等松手再滚。 */
+    var sel = window.getSelection && window.getSelection();
+    if (sel && !sel.isCollapsed && sel.toString().trim()) return;
     try { box.scrollTop = box.scrollHeight; } catch (err) {}
   }
 
@@ -2268,8 +2273,13 @@
      服务端响应里带 `#article-body-*` 的 OOB 片段，htmx 会自动用它替换正文 ——
      于是「列表 + 正文高亮」两处一起变，且滚动位置不动。 */
   function marksHxPost(url, fields, ctxOverride) {
-    var ctx = ctxOverride || marksCtx(document.querySelector(".marks"));
-    if (!ctx && !(fields && fields.source_type)) {
+    /* ★ fields 里若已显式给了 source_type/source_id，就以它为准、不再用
+       querySelector(".marks") 兜底 —— 兜底拿到的是文档里**第一个** marks 容器，
+       在「问AI」浮窗删对话消息上的划线时会把来源误判成文章正文（entry/report），
+       刷错容器、二次删除报"痕迹不存在"（2026-12-01）。 */
+    var hasSrc = !!(fields && fields.source_type && fields.source_id);
+    var ctx = ctxOverride || (hasSrc ? null : marksCtx(document.querySelector(".marks")));
+    if (!ctx && !hasSrc) {
       window.toast("找不到当前内容块", 2500); return;
     }
     /* source_type/source_id 是每个端点都需要的，统一在这里补上，
@@ -2694,7 +2704,15 @@
       /* ★ 点一下就删、不弹 confirm：× 只在 hover 才出、且精确指向这一条，
          误触率低；而原生 confirm 会打断阅读，正是要消掉的"不自然"。 */
       marksHoverHide();
+      /* ★ 显式带上这条高亮所属的来源（source_type/source_id）：
+         marksHxPost 的兜底会去 querySelector(".marks") 找**文档里第一个** marks
+         容器 —— 在「问AI」浮窗里删对话消息上的划线时，那会拿到文章正文的
+         entry/report 容器，刷新错地方、二次删除还报"痕迹不存在"（2026-12-01）。
+         marksCtx(el) 会顺着 data-mark-type 向上找到正确的 chat 来源。 */
+      var src = marksCtx(el);
       marksHxPost("/wiki/mark/delete", {
+        source_type: src ? src.type : "",
+        source_id: src ? src.id : "",
         kind: isAn ? "annotation" : "highlight", id: id
       });
       window.toast("已删除" + (isAn ? "批注" : "划线"), 1800);
@@ -2988,11 +3006,18 @@
     if (!tgt || !tgt.closest) return;
     var body = tgt.closest(".ai-panel-body");
     if (!body) return;
-    /* ★ 片段刚加载完（首次打开）就滚到底看到最新回答（2026-11-19）。
-       深链 ?msg= 待定位时不滚，交给 tryLocate 精确跳到那条。 */
-    if (!locateMsgId) wcScrollBottom(body);
     var panel = body.closest(".ai-panel");
-    if (panel && panel === aiPendingAuto) { aiPendingAuto = null; aiTryAutosend(panel); }
+    /* ★ 只有「对话片段首次加载」这一次滚到底（2026-12-01）。
+       划线/编辑/删除消息上的痕迹走 OOB 替换同一条消息，也会触发本监听，
+       但那是局部更新，不该把浮窗拽到底 —— 之前这里无条件滚底，正是
+       「划完线视线突然跳到底」的根因（选区已被 OOB 替换清空，靠选区判断
+       也拦不住）。aiPendingAuto 只在首次 GET 前设置、在这里清空，恰好是
+       这次「首次加载」的可靠标记。深链 ?msg= 待定位时不滚，交给 tryLocate。 */
+    if (panel && panel === aiPendingAuto) {
+      aiPendingAuto = null;
+      if (!locateMsgId) wcScrollBottom(body);
+      aiTryAutosend(panel);
+    }
   });
 
   /* ---------------- 对话输入框：提交 / 草稿 ----------------
