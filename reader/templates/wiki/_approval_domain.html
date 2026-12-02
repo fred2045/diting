@@ -1,0 +1,42 @@
+{% comment %}
+审批浮层②主工作区的领域行（2026-12-02）：domain 是受控单继承分类法，取值只能
+来自 Meta/ontology.md 的「领域」表（清单由 core.wiki.ontology_domains() 解析）。
+审批时点一下当前 domain 就地改成下拉选择，不必再走审批对话打字说「把域改成…」。
+
+为什么放在标签下面：domain 和标题/标签一样是「这页是什么」的一句话，改它的动作
+同级（点一下就改），不该藏在审批对话里。
+
+★ 两种形态：display（domain 文本按钮）与 edit（下拉 select + 保存/取消）。
+  GET 片段根节点就是本 .approval-domain（htmx 换的就是它）；保存 POST 换整个
+  #approval-workarea —— 改 domain 不换 slug、不影响草稿文件名（草稿在 .drafts/
+  里，domain 只是 frontmatter 字段），但工作区要刷新以显示新值 + 左右栏状态一致。
+★ 改 domain 走与审批对话同一套 wa.set("domain") 链（含受控清单校验），
+  不是第二套写路径 —— 判据只有一份，页面放行 = 写盘放行，不会漂。
+★ 删页提案不显示：这份稿入库后页就没了，改它的 domain 没有任何去处（与标签同）。
+{% endcomment %}
+<div class="approval-domain">
+  {% if edit %}
+  <form class="domain-edit-form" hx-post="/wiki/approval/domain/save"
+        hx-target="#approval-workarea" hx-swap="outerHTML">
+    {% csrf_token %}
+    <input type="hidden" name="slug" value="{{ slug }}">
+    <select class="domain-select" name="domain" autofocus>
+      {% for d in domains %}
+      <option value="{{ d }}"{% if d == domain %} selected{% endif %}>{{ d }}</option>
+      {% endfor %}
+    </select>
+    <button class="btn mini" type="submit">保存</button>
+    <button class="btn mini" type="button"
+            hx-get="/wiki/approval/domain?slug={{ slug }}&cancel=1"
+            hx-target="closest .approval-domain" hx-swap="outerHTML">取消</button>
+  </form>
+  {% else %}
+  <span class="domain-label">领域</span>
+  <button class="domain-edit" type="button" title="点击修改领域"
+          hx-get="/wiki/approval/domain?slug={{ slug }}"
+          hx-target="closest .approval-domain" hx-swap="outerHTML"
+          {% if mutex_msg %}disabled title="{{ mutex_msg }}"{% endif %}>
+    <code>{{ domain|default:"域缺失" }}</code>
+  </button>
+  {% endif %}
+</div>

@@ -486,13 +486,17 @@ def _approval_workarea_ctx(slug: str) -> dict:
     #   抛错）——「三个 return 分支都要带」是同一条教训（见 mutex_msg 的注释）。
     empty_tags = {"tags": [], "tag_vocab_json": "[]", "tag_err": "",
                   "tag_max_n": wa.TAG_MAX_N}
+    # ★ 受控 domain 清单（Meta/ontology.md 的「领域」表，进程内缓存）：
+    #   三个 return 分支都带，模板 _approval_domain.html 的下拉要遍历它。
+    domains = wstore.ontology_domains()
     if not slug:
         return {"ok": False, "empty": True, "err": "没有可预览的草稿",
                 "mutex_msg": mutex, "related": [], "related_state": "none",
                 "related_err": "", "related_note": "",
                 "related_auto": False,
                 "ordinary": False, "merge_targets": [],
-                "merge_err": "", **empty_tags}
+                "merge_err": "", "domain": "", "domains": domains,
+                "domain_err": "", **empty_tags}
     info = wa.read("draft", slug)
     if not info.get("ok"):
         return {"ok": False, "empty": True, "slug": slug,
@@ -501,7 +505,8 @@ def _approval_workarea_ctx(slug: str) -> dict:
                 "related_err": "", "related_note": "",
                 "related_auto": False,
                 "ordinary": False, "merge_targets": [],
-                "merge_err": "", **empty_tags}
+                "merge_err": "", "domain": "", "domains": domains,
+                "domain_err": "", **empty_tags}
     # ★ 草稿编号 D<draft_id>（稳定自增 id）只在左侧列表显示（_approval_list.html），
     #   工作区标题行 2026-11-11 起可点击直改标题，不再重复 Dn。
     body = info["body"] or ""
@@ -620,6 +625,12 @@ def _approval_workarea_ctx(slug: str) -> dict:
         "empty": False,
         "slug": slug,
         "title": info["fm"].get("title") or slug,
+        # ★ 领域就地改（2026-12-02）：当前草稿 domain + 受控清单（下拉选项）。
+        #   domain 改的是 frontmatter 字段、不换 slug、不影响草稿文件名，
+        #   与标题不同（标题会同步改 slug），故保存后无需迁移审批标记等。
+        "domain": str(info["fm"].get("domain") or "").strip(),
+        "domains": domains,
+        "domain_err": "",
         "candidates": info.get("candidates") or [],
         # ★ 标签编辑器（2026-11-16 用户提「审核页面应该有编辑 tags 的地方」）：
         #   当前草稿的标签、全库词表（输入时提示「库里已有的」）、以及上一次
@@ -836,6 +847,78 @@ def approval_tags(request):
                    if str(t).strip()]
     log.info("wiki 标签：%s → %s", slug, "、".join(ctx["tags"]) or "（空）")
     return frag(ctx)
+
+
+# ---------------------------------------------------------------------------
+# 审批浮层领域直改（2026-12-02）：domain 是受控单继承分类法，取值只能来自
+# Meta/ontology.md 的「领域」表。审批时点一下当前 domain 就地改成下拉选择，
+# 不必再走审批对话打字说「把域改成…」。改 domain 走与对话同一套
+# wa.set("domain") 链（含受控清单校验），所以没有第二套写路径。
+# ---------------------------------------------------------------------------
+
+def approval_domain(request):
+    """GET ?slug=x[&cancel=1]：领域行两种形态的片段（根节点 .approval-domain）。
+
+    默认返回编辑态（下拉 select + 保存/取消）；cancel=1 返回展示态（纯取消用）。
+    ★ GET 只读：只渲染片段，不写 .drafts/。
+    """
+    slug = (request.GET.get("slug") or "").strip()
+    ctx = _approval_workarea_ctx(slug)
+    if not ctx.get("ok"):
+        # 草稿没了（并发退稿 / 入库）：不回片段、不换节点，旧 domain 原地留着
+        return HttpResponse("", status=404)
+    ctx["edit"] = request.GET.get("cancel") != "1"
+    return render(request, "wiki/_approval_domain.html", ctx)
+
+
+@require_POST
+def approval_domain_save(request):
+    """POST：应用 domain 修改 → 回整个工作区 + 左侧列表 oob。
+
+    ★ 改 domain 不换 slug（草稿文件在 .drafts/<slug>.md，domain 只是 frontmatter
+      字段），选中不用跟着动 —— 但工作区要刷新以显示新值、左右栏状态一致。
+    ★ 判据全在 `wa.set("domain")`（受控清单校验），本视图不复制「值是否在清单
+      里」这条判断，复制就会漂（页面放行、写盘拒绝）。
+    ★ 失败回工作区片段并挂 domain_err（编辑态保持、选择不丢），模式同 title_err。
+    """
+    slug = (request.POST.get("slug") or "").strip()
+    want = (request.POST.get("domain") or "").strip()
+
+    def fail(text):
+        log.warning("wiki 审批领域直改被拒：%s（%s）", slug, text)
+        ctx = _approval_workarea_ctx(slug)
+        ctx["edit"] = True
+        ctx["domain_err"] = text
+        return HttpResponse(render_to_string(
+            "wiki/_approval_workarea.html", ctx, request=request))
+
+    # ★ 草稿读不到（并发退稿 / 入库）回 404：前端保持原样，绝不回一个「空 domain」
+    #   —— 那看起来像「领域被清空了」。与 approval_tags 同口径。
+    info = wa.read("draft", slug)
+    if not info.get("ok"):
+        return HttpResponse(info.get("err") or "读不到这份草稿", status=404)
+    if msg := _compile_running_guard():
+        return fail(msg)
+    if not slug:
+        return fail("缺少 slug")
+    if not want:
+        return fail("领域不能为空")
+    ok, payload = wa.set("domain", {"slug": slug, "domain": want})
+    if not ok:
+        return fail(str(payload))
+    log.info("wiki 审批领域直改：%s → %s", slug, want)
+    shell = _approval_shell_ctx(request)
+    html = render_to_string("wiki/_approval_workarea.html",
+                            _approval_workarea_ctx(slug), request=request)
+    html += render_to_string(
+        "wiki/_approval_list.html",
+        {"drafts": shell["drafts"], "count": shell["count"],
+         "selected_slug": slug, "approved": shell["approved"], "oob": True},
+        request=request)
+    resp = HttpResponse(html)
+    resp["HX-Trigger"] = json.dumps(
+        {"wikiFlash": {"msg": payload.get("note") or "领域已更新"}})
+    return resp
 
 
 @require_POST

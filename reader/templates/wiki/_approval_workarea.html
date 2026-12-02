@@ -36,6 +36,19 @@
   {% endif %}
 
   {% comment %}
+  ★ 领域就地改（2026-12-02）：domain 是受控单继承分类法，点一下当前 domain 就地
+    下拉选择（清单来自 Meta/ontology.md 的「领域」表），走 wa.set("domain") 链。
+    ★ 与标签同：删页提案不显示 —— 这份稿入库后页就没了，改它的 domain 没有任何
+      去处，写进去只是给「即将消失的文件」添噪音。
+  {% endcomment %}
+  {% if domain_err %}
+  <div class="alert-bar is-bad">领域未改：{{ domain_err }}</div>
+  {% endif %}
+  {% if not delete %}
+  {% include "wiki/_approval_domain.html" %}
+  {% endif %}
+
+  {% comment %}
   ★ 单页退稿（2026-11-09 从首页工作台搬来）：首页草稿卡下线后这里是唯一退稿入口。
     理由走表单字段（utf-8 body），不用 hx-prompt（HTTP 头 latin-1 装不下中文，实测）。
     ★ 2026-11-13 起成功**不整页刷新、不关浮层**：服务端一次刷工作区 / 列表 /

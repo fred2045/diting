@@ -1030,6 +1030,26 @@ a.tag-more:hover { color: var(--text); }
   border: 1px solid var(--line); border-radius: 4px;
   background: transparent; color: inherit;
 }
+/* 领域直改（2026-12-02）：domain 文本是可点按钮，悬停虚线提示可点；
+   下拉选受控清单，编译中禁用同口径 */
+.approval-domain { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
+.domain-label { font-size: 12px; color: var(--muted); padding-top: 1px; }
+.approval-domain button.domain-edit {
+  font: inherit; color: inherit; background: none; border: 0; padding: 0;
+  cursor: pointer; text-align: left;
+}
+.approval-domain button.domain-edit:hover code {
+  text-decoration: underline; text-decoration-style: dashed; text-underline-offset: 3px;
+}
+.approval-domain button.domain-edit:disabled { cursor: default; }
+.approval-domain button.domain-edit:disabled code { text-decoration: none; }
+.domain-edit-form { display: flex; align-items: center; gap: 8px; }
+.domain-select {
+  font: inherit; font-size: 14px; padding: 3px 6px; min-width: 140px;
+  border: 1px solid var(--line); border-radius: 4px;
+  background: transparent; color: inherit;
+}
+.domain-select option { color: #000; background: #fff; }
 .approval-cols { display: flex; gap: 14px; align-items: flex-start; }
 .approval-left { flex: 0 0 340px; max-width: 340px; }
 .approval-right { flex: 1 1 auto; min-width: 0; }

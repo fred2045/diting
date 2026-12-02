@@ -31,6 +31,10 @@ urlpatterns = [
     # 审批浮层标签就地改（2026-11-16）：只吃 POST，回 chip 片段；仍只写 .drafts/
     # （不碰 wiki/），入库照旧只有 commit / approve 一条路。
     path("wiki/approval/tags", views.approval_tags, name="wiki_approval_tags"),
+    # 审批浮层领域直改（2026-12-02）：GET 取编辑/展示态片段（只读），POST 保存
+    # （改 domain 走与审批对话同一套 wa.set("domain") 链，含受控清单校验）。
+    path("wiki/approval/domain", views.approval_domain, name="wiki_approval_domain"),
+    path("wiki/approval/domain/save", views.approval_domain_save, name="wiki_approval_domain_save"),
     # 「找找相关页」（2026-11-11）：审批期唯一一次 LLM 推荐，落点在
     # core.wiki_related.recommend；结果带指纹缓存，渲染路径只读缓存、零 LLM。
     path("wiki/approval/related", views.approval_related,
