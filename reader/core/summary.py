@@ -813,27 +813,65 @@ def _level_distribution(entries, ratings, meta, dropped_l1) -> dict:
     return dist
 
 
+def _pct(n: int, total: int) -> float:
+    """占比（百分数）；分母为 0 时报 0，别让统计段抛 ZeroDivisionError。"""
+    return (n / total * 100) if total else 0.0
+
+
+def _is_l2plus(item) -> bool:
+    """L2+ 口径：素材里的最终级别 L2/L3（含未评级但源默认 L2/L3 的条目）。
+
+    ★ 与正文角标一致（`reporttext.level_label`）：build_items 已经把 L0 过滤掉，
+      剩下条目的 level 就是读者看到的级别 —— fail_open / 未配判据也按这个级别
+      进正文。所以这里不再按 `rated` 筛，否则统计和正文角标对不上。
+    """
+    lv = item.get("level")
+    if isinstance(lv, str):
+        lv = lv.strip().lstrip("L")
+    try:
+        return int(lv or 0) >= 2
+    except (TypeError, ValueError):
+        return False
+
+
 def _stats_data(items, by_cat, nodes=None, level_dist=None) -> dict:
     """算一份真值。**统计不让模型算** —— 它只会照着素材里的数字编。"""
     by_feed = {}
     for it in items:
         name = it.get("feed_name") or f"#{it['feed_id']}"
-        by_feed.setdefault(it["feed_id"], [0, name])[0] += 1
+        # [条数, 源名, L2+条数]
+        slot = by_feed.setdefault(it["feed_id"], [0, name, 0])
+        slot[0] += 1
+        slot[2] += _is_l2plus(it)
     top = sorted(by_feed.items(), key=lambda kv: (-kv[1][0], kv[0]))[:8]
     cats = sorted(by_cat.values(), key=lambda c: (-len(c["items"]), c["title"]))
     kinds = {}
     for it in items:
         kinds[it["kind"]] = kinds.get(it["kind"], 0) + 1
     total = len(items)
+    l2plus = sum(1 for it in items if _is_l2plus(it))
+    top_rows = [{"feed_id": fid, "name": v[1], "n": v[0], "pct": _pct(v[0], total),
+                 "l2plus": v[2], "l2plus_pct": _pct(v[2], l2plus)}
+                for fid, v in top]
+    rest_n = total - sum(t["n"] for t in top_rows)
+    rest_l2 = l2plus - sum(t["l2plus"] for t in top_rows)
+    cat_rows = []
+    for c in cats:
+        n = len(c["items"])
+        cl2 = sum(1 for it in c["items"] if _is_l2plus(it))
+        cat_rows.append({"title": c["title"], "n": n, "pct": _pct(n, total),
+                         "l2plus": cl2, "l2plus_pct": _pct(cl2, l2plus)})
     return {
         "total": total,
+        "l2plus": l2plus,
+        "l2plus_pct": _pct(l2plus, total),
         "feeds_with": len(by_feed),
         "feeds_all": len(nodes) if nodes is not None else None,
-        "cats": [{"title": c["title"], "n": len(c["items"]),
-                  "pct": (len(c["items"]) / total * 100 if total else 0)} for c in cats],
-        "top": [{"feed_id": fid, "name": v[1], "n": v[0],
-                 "pct": (v[0] / total * 100 if total else 0)} for fid, v in top],
-        "concentration": (sum(v[0] for _, v in top[:3]) / total * 100 if total else 0),
+        "cats": cat_rows,
+        "top": top_rows,
+        "rest": {"n": rest_n, "pct": _pct(rest_n, total),
+                 "l2plus": rest_l2, "l2plus_pct": _pct(rest_l2, l2plus)},
+        "concentration": _pct(sum(v[0] for _, v in top[:3]), total),
         "zero_cats": sum(1 for c in cats if not c["items"]),
         # ★ 「未分级」拆三种，别混着报（2026-11-26 排查：53 条全是 no_criteria，
         #   被误当成「分级没跑完」，实为「该源没配判据、本就走默认」；2026-11-27
@@ -873,26 +911,34 @@ def _stats_section(items, by_cat, nodes=None, level_dist=None) -> str:
     #   被过滤、L1 被丢，又把 default/fail 当「未分级」混着说，数字还是错的）。
     level_line = _level_line(level_dist)
     L = ["## 一、数量统计", "",
-         f"- 总条目 **{d['total']}**；{src_line}；"
-         f"分类 {len(d['cats'])} 个（0 产出 {d['zero_cats']}）",
+         f"- 总条目 **{d['total']}**；其中 L2+ **{d['l2plus']}**（{d['l2plus_pct']:.0f}%）；"
+         f"{src_line}；分类 {len(d['cats'])} 个（0 产出 {d['zero_cats']}）",
          f"- 集中度（TOP3 源）**{d['concentration']:.0f}%**",
          f"- 规则层分布：{dist or '—'}"]
     if level_line:
         L.append(f"- 分级去向：{level_line}")
     L.append("")
 
-    L += ["", "**按分类**", "", "| 分类 | 条数 | 占比 |", "| --- | --- | --- |"]
+    # ★ 2026-12-10：两张明细表右侧各加 L2+ 条数 / 占比（用户：L2+ 才是关键）。
+    #   占比列的分母与左侧「占比」平行 —— 前者是全量条目，后者是全量 L2+ 条目，
+    #   所以读起来是「这个分类/源贡献了多少条关键内容」，不是「该分类里 L2+ 的密度」。
+    L += ["", "**按分类**", "",
+          "| 分类 | 条数 | 占比 | L2+条数 | L2+占比 |",
+          "| --- | --- | --- | --- | --- |"]
     for c in d["cats"]:
-        L.append(f"| {c['title']} | {c['n']} | {c['pct']:.0f}% |")
+        L.append(f"| {c['title']} | {c['n']} | {c['pct']:.0f}% | "
+                 f"{c['l2plus']} | {c['l2plus_pct']:.0f}% |")
 
     L += ["", f"**按源 TOP{len(d['top'])}**", "",
-          "| 源 | #id | 条数 | 占比 |", "| --- | --- | --- | --- |"]
+          "| 源 | #id | 条数 | 占比 | L2+条数 | L2+占比 |",
+          "| --- | --- | --- | --- | --- | --- |"]
     for f in d["top"]:
-        L.append(f"| {f['name']} | #{f['feed_id']} | {f['n']} | {f['pct']:.0f}% |")
-    rest = d["total"] - sum(f["n"] for f in d["top"])
-    if rest > 0:
-        L.append(f"| 其余 {d['feeds_with'] - len(d['top'])} 个源 | — | {rest} | "
-                 f"{rest / d['total'] * 100:.0f}% |")
+        L.append(f"| {f['name']} | #{f['feed_id']} | {f['n']} | {f['pct']:.0f}% | "
+                 f"{f['l2plus']} | {f['l2plus_pct']:.0f}% |")
+    rest = d["rest"]
+    if rest["n"] > 0:
+        L.append(f"| 其余 {d['feeds_with'] - len(d['top'])} 个源 | — | {rest['n']} | "
+                 f"{rest['pct']:.0f}% | {rest['l2plus']} | {rest['l2plus_pct']:.0f}% |")
     return "\n".join(L)
 
 
