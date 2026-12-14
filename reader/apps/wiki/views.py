@@ -481,6 +481,9 @@ def _approval_workarea_ctx(slug: str) -> dict:
     # ★ 三个 return 分支都要带 mutex_msg：模板判 `{% if mutex_msg %}`，
     #   漏一个分支 → 缺上下文变量被 Django 当成空值 → 静默走进「不禁用」。
     mutex = _compile_running_guard()
+    # ★ 候选 ⋯ 菜单的移走目标（2026-12-14）：三个 return 分支都要带这两个键。
+    #   缺键会被 Django 当空值静默渲染成两个空组，人看着像「库里没别的地方可去」。
+    move_to_pages, move_to_drafts = [], []
     # ★ 空态也要给标签键：模板 `_approval_tags.html` 里读 `tags` / `tag_vocab_json`，
     #   缺上下文变量会被 Django 当空值静默渲染（`data-vocab=""` 会让前端 JSON.parse
     #   抛错）——「三个 return 分支都要带」是同一条教训（见 mutex_msg 的注释）。
@@ -496,7 +499,8 @@ def _approval_workarea_ctx(slug: str) -> dict:
                 "related_auto": False,
                 "ordinary": False, "merge_targets": [],
                 "merge_err": "", "domain": "", "domains": domains,
-                "domain_err": "", **empty_tags}
+                "domain_err": "", "move_to_pages": move_to_pages,
+                "move_to_drafts": move_to_drafts, **empty_tags}
     info = wa.read("draft", slug)
     if not info.get("ok"):
         return {"ok": False, "empty": True, "slug": slug,
@@ -506,7 +510,8 @@ def _approval_workarea_ctx(slug: str) -> dict:
                 "related_auto": False,
                 "ordinary": False, "merge_targets": [],
                 "merge_err": "", "domain": "", "domains": domains,
-                "domain_err": "", **empty_tags}
+                "domain_err": "", "move_to_pages": move_to_pages,
+                "move_to_drafts": move_to_drafts, **empty_tags}
     # ★ 草稿编号 D<draft_id>（稳定自增 id）只在左侧列表显示（_approval_list.html），
     #   工作区标题行 2026-11-11 起可点击直改标题，不再重复 Dn。
     body = info["body"] or ""
@@ -606,6 +611,37 @@ def _approval_workarea_ctx(slug: str) -> dict:
                           "title": p.get("title") or p["slug"],
                           "domain": p.get("domain") or ""} for p in pages_all]
         merge_targets.sort(key=lambda t: (t["domain"], t["title"]))
+
+    # ★ 候选 ⋯ 菜单的移走目标（2026-12-14）：两类分开列，同名**不合并**。
+    #   用户原话「并入到已入库页或者当前的草稿（排除自己，要注意部分已入库会出现
+    #   在当前草稿）」。「部分已入库出现在草稿」= 并入稿 / 编辑稿的 slug 与已入库页
+    #   同名（attach / merge 产物就叫 <目标页>.md）。这两处是**两条不同的写路径**
+    #   （并入页走 attach、并入草稿走 wa.set move），按 slug 去重会丢掉一个目标，
+    #   所以两组都列、各组自己标清身份（`has_draft` / `is_page`），交给人判断。
+    # ★ 排除自己：草稿组跳开当前 slug；页组跳开当前稿 merges/edits 指向的页
+    #   （那是「自己要去的地方」，拆候选给它没意义，底层也会拒）。
+    drafts_all = wstore.list_drafts()
+    page_slugs = {p["slug"] for p in pages_all}
+    draft_slugs = {d["slug"] for d in drafts_all}
+    own_page = str(info.get("merges") or info.get("edits") or "").strip()
+    move_to_pages = [
+        {"slug": p["slug"], "title": p.get("title") or p["slug"],
+         "domain": p.get("domain") or "",
+         # 同名草稿存在时提醒：并入的是**已入库页**，会生成/更新并入稿，
+         # 不是改那份草稿 —— 这正是两种写路径最容易混的地方。
+         "has_draft": p["slug"] in draft_slugs}
+        for p in pages_all if p["slug"] != own_page
+    ]
+    move_to_pages.sort(key=lambda t: (t["domain"], t["title"]))
+    move_to_drafts = [
+        {"slug": d["slug"], "title": d.get("title") or d["slug"],
+         "domain": d.get("domain") or "", "draft_id": d.get("draft_id"),
+         # 这份草稿同时是已入库页时标出来：并入它改的是草稿分组，
+         # 不是覆盖已入库页，别让人以为选了「并入页」。
+         "is_page": d["slug"] in page_slugs}
+        for d in drafts_all if d["slug"] != slug
+    ]
+    move_to_drafts.sort(key=lambda t: (t["domain"], t["title"]))
     return {
         "related": related,
         "related_state": related_state,
@@ -621,6 +657,9 @@ def _approval_workarea_ctx(slug: str) -> dict:
         #   另给 `ordinary` 兜一层 —— 缺变量被当空值时不至于渲染出半个空表单。
         "merge_targets": merge_targets,
         "merge_err": "",
+        # ★ 候选 ⋯ 菜单的移走目标（两组分开，同名项各自保留，见上方注释）
+        "move_to_pages": move_to_pages,
+        "move_to_drafts": move_to_drafts,
         "ok": True,
         "empty": False,
         "slug": slug,
@@ -982,6 +1021,111 @@ def approval_merge_into(request):
     if payload.get("archived"):
         flash += "（源稿已归档）"
     resp["HX-Trigger"] = json.dumps({"wikiFlash": {"msg": flash}})
+    return resp
+
+
+@require_POST
+def approval_candidate_move(request):
+    """POST：把当前草稿的一条候选「移走」到已入库页或另一份草稿。
+
+    ★ 审批浮层左栏候选卡 ⋯ 菜单的落点（2026-12-14）。此前逐条候选的并入只能靠
+      审批对话让模型转述一句话；菜单把**同一个 core 动作**摆成两个直接入口：
+        - to_kind=page  → `ingest.attach_candidates_to_page`（并入已入库页，产出
+          并入稿，源稿留其余候选）
+        - to_kind=draft → `wa.set("candidates", move)`（草稿间移动，目标已存在则
+          追加；源稿候选清空时自动归档）
+      判据全在 core 一处，视图只分流 + 把结果刷回浮层，不重写「目标合法吗」。
+      同名目标（并入稿就叫 <目标页>.md）两组各自保留，选哪组走哪条路径。
+    ★ 改分组会重编结论（花钱），只在人点菜单项时发生；渲染本片段零 LLM。
+    ★ 同所有写视图：先过 `_compile_running_guard()`。
+    """
+    slug = (request.POST.get("slug") or "").strip()
+    cand_raw = (request.POST.get("cand_id") or "").strip()
+    to = (request.POST.get("to") or "").strip()
+    kind = (request.POST.get("to_kind") or "").strip()
+
+    def fail(text):
+        log.warning("wiki 候选移走被拒：%s #%s → %s/%s（%s）",
+                    slug, cand_raw, to, kind, text)
+        ctx = _approval_workarea_ctx(slug)
+        ctx["move_err"] = "未移走：" + text
+        return HttpResponse(render_to_string(
+            "wiki/_approval_workarea.html", ctx, request=request))
+
+    if msg := _compile_running_guard():
+        return fail(msg)
+    try:
+        cid = int(cand_raw)
+    except (TypeError, ValueError):
+        return fail("候选 id 非法：" + cand_raw)
+    if not slug or not to:
+        return fail("缺少草稿名或目标")
+    if kind not in ("page", "draft"):
+        return fail("目标类型非法（只能 page / draft）：" + kind)
+
+    polish_failed = []
+    if kind == "page":
+        # ★ 全移走 = 整页并入（2026-12-14）：attach 的 `keep` 守卫会拒「这份草稿
+        #   只有这些候选」，可 ⋯ 菜单逐条移走到最后一条时正是这个形状 —— 人本来
+        #   只是想一条条搬，不该在最后一条撞一句「请用浮层另一个按钮」。
+        #   普通新页稿直接改走 merge_draft_into：归档源稿、不新建替换稿，与浮层
+        #   『改为并入』同一条路径（回执 archived 已让下方 selected 跟随到并入稿）。
+        #   ★ 只放行普通新页稿：已有去向的稿不能转 —— merges 稿的文件本身就是
+        #     另一页的并入稿，归档它会撤销那页的并入决定；这类稿仍走 attach 原语义
+        #     （它 11-22 特意放开「拆候选改投别页」，别在这里收回去）。
+        info = wa.read("draft", slug)
+        src_ids = wstore._cand_ids(info["fm"]) if info.get("ok") else []
+        whole = bool(src_ids) and set(src_ids) == {cid}
+        ordinary = info.get("ok") and not wstore.draft_direction(info["fm"])
+        if whole and ordinary:
+            ok, payload = ingest.merge_draft_into(slug, to)
+            if ok and payload.get("polish_err"):
+                polish_failed = [payload.get("draft") or to]
+        else:
+            ok, payload = ingest.attach_candidates_to_page(slug, [cid], to)
+            if ok:
+                # attach 内部已重编两份，失败名单直接采信 core 的回执。
+                polish_failed = list(payload.get("polish_failed") or [])
+    else:
+        ok, payload = wa.set("candidates",
+                             {"move": [cid], "from": slug, "to": to})
+        if ok:
+            # ★ 与审批对话 set 分支同一口径：只重编本次影响的页，顺序有契约
+            #   （先候选减少的源页，后候选新增的目标页）。
+            for s in wiki_loop._affected_slugs(payload):
+                good, why = wiki_loop._polish_one(s)
+                if not good:
+                    polish_failed.append(s)
+                    log.error("候选移走后重编 %s 失败：%s", s, why)
+
+    if not ok:
+        return fail(str(payload))
+
+    # ★ 源稿可能因候选全移走被归档（wa.set move 的语义）；选中跟随到目标。
+    selected = to if slug in (payload.get("archived") or []) else slug
+    shell = _approval_shell_ctx(request)
+    ctx = _approval_workarea_ctx(selected)
+    if polish_failed:
+        ctx["move_err"] = (
+            "候选已移走，但结论重编失败：%s —— 草稿仍带待重编标记，"
+            "先重编再提交。" % "、".join(polish_failed))
+    html = render_to_string("wiki/_approval_workarea.html", ctx, request=request)
+    html += render_to_string(
+        "wiki/_approval_list.html",
+        {"drafts": shell["drafts"], "count": shell["count"],
+         "selected_slug": selected, "approved": shell["approved"], "oob": True},
+        request=request)
+    html += render_to_string(
+        "wiki/_approval_head.html",
+        {"count": shell["count"], "mutex_msg": shell["mutex_msg"], "oob": True},
+        request=request)
+    chat = _approval_chat_ctx(selected_slug=selected)
+    chat["oob"] = True
+    html += render_to_string("wiki/_approval_chat.html", chat, request=request)
+    resp = HttpResponse(html)
+    resp["HX-Trigger"] = json.dumps(
+        {"wikiFlash": {"msg": "已把候选 #%s 移走 → %s"
+                             % (cid, payload.get("draft") or to)}})
     return resp
 
 

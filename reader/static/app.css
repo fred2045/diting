@@ -1689,6 +1689,29 @@ a.tag-more:hover { color: var(--text); }
 }
 .cand-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .cand-head b { font-size: 14px; font-weight: 600; }
+/* ---- 候选 ⋯ 逐条移走菜单（2026-12-14）：按钮推到卡片右上角，不抢 claim 的位置。
+   ★ 菜单内容可能几十项（全库页 + 草稿），限高 + 内部滚动，别把浮层撑出屏幕。
+   ★ right 对齐到卡片右缘；左栏只有 340px，菜单宽度贴住卡片、不溢出。 */
+.cand-move { margin-left: auto; }
+.cand-more {
+  border: 1px solid transparent; background: transparent; color: var(--muted);
+  font-size: 16px; line-height: 1; padding: 2px 7px; border-radius: 5px;
+  cursor: pointer;
+}
+.cand-more:hover { border-color: var(--line); background: #f0efea; color: var(--text); }
+.cand-move-menu {
+  min-width: 220px; max-width: 300px;
+  max-height: min(420px, 60vh); overflow-y: auto;
+}
+.cand-move-menu .menu-cap {
+  padding: 4px 8px; font-size: 11px; color: var(--muted);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.cand-move-menu .menu-label {
+  padding: 5px 8px 3px; font-size: 11px; font-weight: 600; color: var(--fg-dim);
+  border-top: 1px solid var(--line);
+}
+.cand-move-menu button { white-space: normal; line-height: 1.35; }
 /* 「我的原话」是这张卡的证据：引用块样式 + 左边一道灰条，和正文区分开。
    ★ 用 blockquote 而不是 <q>：候选的 quote 常是多行，<q> 会加引号且不能折行。 */
 .cand-quote {

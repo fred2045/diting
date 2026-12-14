@@ -43,6 +43,10 @@ urlpatterns = [
     # 落点在 core.ingest.merge_draft_into，视图不复制目标合法性判据。
     path("wiki/approval/merge-into", views.approval_merge_into,
          name="wiki_approval_merge_into"),
+    # 候选 ⋯ 菜单逐条移走（2026-12-14）：逐条候选并入页/另一份草稿的直接入口，
+    # 与整份『改为并入』分开。只接受 POST（会改分组、重编结论、花钱）。
+    path("wiki/approval/candidate-move", views.approval_candidate_move,
+         name="wiki_approval_candidate_move"),
     # 审批对话（第五步 5b）：GET 懒加载 / POST 发送（调 wiki_loop.run）/ POST 清空
     path("wiki/approval/chat", views.approval_chat, name="wiki_approval_chat"),
     path("wiki/approval/chat/send", views.approval_chat_send, name="wiki_approval_chat_send"),

@@ -11,6 +11,13 @@
   {% if discard_err %}
   <div class="alert-bar is-bad">退稿未生效：{{ discard_err }}</div>
   {% endif %}
+  {% comment %}
+  ★ 候选 ⋯ 菜单逐条移走的失败提示（2026-12-14）：与 merge_err 同口径 —— 失败
+    留在工作区可见处，不用会消失的 toast，免得人反复点同一个菜单项。
+  {% endcomment %}
+  {% if move_err %}
+  <div class="alert-bar is-bad">{{ move_err }}</div>
+  {% endif %}
   {% if empty %}
   <div class="empty">
     <p><b>没有可预览的草稿。</b>{{ err|default:"" }}</p>
@@ -353,6 +360,63 @@
           {% endcomment %}
           {% if c.is_copy %}<span class="copy-badge" title="复制件：这条判断的主编页在别处，这里是镜像引用">复制</span>{% endif %}
           <span class="meta">{{ c.group_label }}</span>
+          {% comment %}
+          ★ 逐条移走菜单（2026-12-14）：此前候选的并入只能去 ③ 对话打一句话，
+            现在每条右上角一个 ⋯，直接把**这一条**投到已入库页或另一份草稿。
+            移走语义（源稿删掉这条）与对话的 merge_into / set move 一致，落点
+            同一组 core 函数；这是入口，不是第二套判据。
+            ★ 两组目标各自保留、同名不合并（并入稿就叫 <目标页>.md）：选「并入
+            已入库页」走 attach（产出并入稿），选「并入草稿」走 set move（改草稿
+            分组），菜单项上用 [页]/[草稿] 标清，免得选错写路径。
+            ★ [data-menu-toggle] 复用 app.js 现有的点击委托（document 级，浮层
+            是动态插入的也能响应）；menu 里的表单提交后 app.js 自动收起菜单。
+          {% endcomment %}
+          <div class="dropdown cand-move">
+            <button type="button" class="cand-more" data-menu-toggle
+                    title="把这条候选移走（并入已入库页或另一份草稿）"
+                    aria-label="移走候选 #{{ c.cand_id }}">⋯</button>
+            <div class="menu cand-move-menu" hidden>
+              <div class="menu-cap">移走 #{{ c.cand_id }} · {{ c.claim|truncatechars:18 }}</div>
+              {% if mutex_msg %}
+              <div class="menu-cap">编译进行中，暂不能移走</div>
+              {% endif %}
+              {% if move_to_pages %}
+              <div class="menu-label">并入已入库页（产出并入稿，提交后覆盖该页）</div>
+              {% for t in move_to_pages %}
+              <form hx-post="/wiki/approval/candidate-move" hx-target="#approval-workarea" hx-swap="outerHTML"
+                    hx-confirm="把候选 #{{ c.cand_id }} 从当前草稿移走、并入已入库页「{{ t.title }}」？会生成/更新该页的并入稿并重编结论（一次模型调用），提交入库后覆盖那一页。">
+                {% csrf_token %}
+                <input type="hidden" name="slug" value="{{ slug }}">
+                <input type="hidden" name="cand_id" value="{{ c.cand_id }}">
+                <input type="hidden" name="to_kind" value="page">
+                <input type="hidden" name="to" value="{{ t.slug }}">
+                <button type="submit" {% if mutex_msg %}disabled{% endif %}>
+                  [页] {{ t.title }}{% if t.has_draft %} · 有同名草稿{% endif %}
+                </button>
+              </form>
+              {% endfor %}
+              {% endif %}
+              {% if move_to_drafts %}
+              <div class="menu-label">并入待审草稿（改那份草稿的分组，不覆盖已入库页）</div>
+              {% for t in move_to_drafts %}
+              <form hx-post="/wiki/approval/candidate-move" hx-target="#approval-workarea" hx-swap="outerHTML"
+                    hx-confirm="把候选 #{{ c.cand_id }} 从当前草稿移走、并入待审草稿「{{ t.title }}」？会改那份草稿的候选分组并重编结论（一次模型调用）；当前稿候选清空会自动归档。">
+                {% csrf_token %}
+                <input type="hidden" name="slug" value="{{ slug }}">
+                <input type="hidden" name="cand_id" value="{{ c.cand_id }}">
+                <input type="hidden" name="to_kind" value="draft">
+                <input type="hidden" name="to" value="{{ t.slug }}">
+                <button type="submit" {% if mutex_msg %}disabled{% endif %}>
+                  [草稿] D{{ t.draft_id|default:"?" }} {{ t.title }}{% if t.is_page %} · 同名已入库页{% endif %}
+                </button>
+              </form>
+              {% endfor %}
+              {% endif %}
+              {% if not move_to_pages and not move_to_drafts %}
+              <div class="menu-cap">库里没有可并入的目标</div>
+              {% endif %}
+            </div>
+          </div>
         </div>
         <blockquote class="cand-quote">{{ c.quote }}</blockquote>
         <div class="cand-actions">
