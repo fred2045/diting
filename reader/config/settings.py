@@ -456,6 +456,10 @@ WIKI_INGEST_ENABLED = env("WIKI_INGEST_ENABLED", "1") == "1"
 WIKI_INGEST_MIN_CHARS = int(env("WIKI_INGEST_MIN_CHARS", "1"))
 # 送进 prompt 的「我的原话」总字数上限（超了截断，并在材料里明说截断了）
 WIKI_INGEST_WORDS_CHARS = int(env("WIKI_INGEST_WORDS_CHARS", "4000"))
+# 全文笔记（digest：手工整理的摘要/外部批注）单条字数上限。★ 超限**拒收不截断**，
+# 与标签/来源等写入口径一致（静默截断会让人以为后半段也存进去了）；笔记单独成段，
+# 不吃 WIKI_INGEST_WORDS_CHARS 的「我的原话」配额。
+WIKI_NOTE_MAX_CHARS = int(env("WIKI_NOTE_MAX_CHARS", "6000"))
 # 正文只作上下文，不参与判断 —— 4000 字够模型理解话题，不必全文
 WIKI_INGEST_ARTICLE_CHARS = int(env("WIKI_INGEST_ARTICLE_CHARS", "4000"))
 # ★ 1600 → 4096（2026-11-02）：提取用的是推理模型，推理链 token 与正文

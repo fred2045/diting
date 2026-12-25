@@ -7,8 +7,15 @@
 
 ★★ 分诊不是「打分排序」，是**排除**。判据只有一句话：
    《正文》= 作者的；《我划出的原文》= 我在意（不是我的结论，但可以沉淀）；
+   《全文笔记》= 我手工整理的素材/他人观点（不是我的结论，但可以沉淀）；
    《我的原话》= 我敲的（唯一算我的判断的一层）。
-   候选可以来自后两层：「我的原话」产出原创判断，「我划出的原文」产出在意的事实/观点。
+   候选可以来自后三层：「我的原话」产出原创判断，后两层产出在意的事实/他人观点。
+
+★★ 2026-12-22 受控放宽：新增《全文笔记》（整篇级，如视频/音频手工整理的 AI 摘要）。
+   它进 `my_words()` 只为让台账指纹 / 信号字数 / 提炼 gate 自动生效，但归属恒为
+   「素材/他人观点」（`quote_from="digest"`），只供给 quote、绝不进「我的判断」。
+   哲学仍是「只有我敲的字才算我的判断」，不是推翻而是把素材层显式化；
+   后来人若见 `digest` 在 `my_words` 里，别当 bug 修回去。
 
 ★★ 「我敲的字」必须排除**预设话术**：快捷问题按钮和「点开即总结」也是 role=user
    的 user 消息，但那是**我点出来的字，不是我想的字**。不排除的话，「总结这篇文章」
@@ -88,8 +95,12 @@ def domains_for_prompt() -> tuple:
 
 CONFIDENCE = ("high", "medium", "low")
 
-#: 我的字的三种来源（给人看的标签；也是 `my_words()` 的 kind）
-WORD_KINDS = {"question": "对话里我问的", "note": "划线备注", "annotation": "批注"}
+#: 我的字的三种来源 + 整篇素材层（给人看的标签；也是 `my_words()` 的 kind）
+#: ★ "digest" 是全文笔记（手工整理的摘要/他人观点）：进 `my_words` 只为让台账指纹、
+#:   信号字数与提炼 gate 自动生效（避免"静默漏提炼"），但归属是素材不是判断，
+#:   在 `_material` 里单独成段、在 `verify_quotes` 里标 `quote_from="digest"`。
+WORD_KINDS = {"question": "对话里我问的", "note": "划线备注", "annotation": "批注",
+              "digest": "全文笔记（素材/他人观点）"}
 
 
 # ------------------------------------------------------------------ 归一化 / 引用校验
@@ -132,8 +143,10 @@ def is_preset(text: str) -> bool:
 def my_words(source_type: str, source_id: str) -> dict:
     """收集「我敲的字」。返回 {items, chars, sections, err}。
 
-    items = [{"kind": "question|note|annotation", "text": ..., "at": dt,
+    items = [{"kind": "question|note|annotation|digest", "text": ..., "at": dt,
               "msg_id": ... | "mark_id": ...}]
+    ★ digest（全文笔记）是素材/他人观点，不是我的判断；此处收录只为信号与台账，
+      归属由 verify_quotes 标成 `quote_from="digest"`。
     ★ 划线的 `quoted_text`（原文摘录）**不进这里**：那是别人的字。
       只有它的 `note`（我自己写的备注）才进。
     ★★ 每条 item 带**来源 id**（2026-11-02 加）：question→`msg_id`（那条消息）、
@@ -167,9 +180,14 @@ def my_words(source_type: str, source_id: str) -> dict:
 
     for a in Annotation.objects.live().filter(source_type=st, source_id=sid).order_by("created_at"):
         body = (a.body or "").strip()
-        if body:
-            out["items"].append({"kind": "annotation", "text": body, "at": a.created_at,
-                                 "mark_id": a.id})
+        if not body:
+            continue
+        # ★ 全文笔记（digest）归属「素材/他人观点」，不是「我的判断」；
+        #   但必须进 items 才会被 words_sig / signal_texts / inventory 算作信号，
+        #   否则只有笔记的条目会静默不触发提炼（项目为这类静默漏付过学费）。
+        kind = "digest" if a.kind == Annotation.DIGEST else "annotation"
+        out["items"].append({"kind": kind, "text": body, "at": a.created_at,
+                             "mark_id": a.id})
 
     # ★ 2026-11-02 修复：对话里的划线备注和批注也要收集
     #   ★★ `at` 必须是真时间：下面要按它排序，None 与 datetime 比较会直接
@@ -239,8 +257,10 @@ def _chat_annotations(source_type: str, source_id: str) -> list:
     if not msg_ids:
         return []
 
+    # ★ 只收「我的批注」：全文笔记（digest）是素材层，不能混进「我的原话」
     ans = (Annotation.objects.live()
-           .filter(source_type="chat", source_id__in=msg_ids).order_by("created_at"))
+           .filter(source_type="chat", source_id__in=msg_ids, kind="annotation")
+           .order_by("created_at"))
     return [{"id": a.id, "body": a.body, "msg_id": a.source_id, "at": a.created_at}
             for a in ans]
 
@@ -290,7 +310,8 @@ def words_sig(words: dict) -> str:
 
 
 def signal_texts(source_type: str, source_id: str, words: Optional[dict] = None) -> list:
-    """一个来源的**全部「信号」原文** = 我的原话 + 我划出的原文。**只有这一份定义。**
+    """一个来源的**全部「信号」原文** = `my_words().items`（含全文笔记）+ 没写备注的划线原文。
+    **只有这一份定义。**
 
     ★★ 2026-11-03 实测（entry 6670）：台账按 `my_words()` 算指纹，收件箱却另外
       把「没写备注的划线原文」也算进信号 —— 同一件事写了两遍，两遍还不一样。
@@ -512,7 +533,7 @@ def title_of(source_type: str, source_id: str) -> str:
 SYSTEM = """你是「谛听」阅读器里的知识编辑。你的任务不是总结文章，而是从**读者的痕迹**里
 找出值得沉淀进个人 wiki 的判断，并按五类判据归档。
 
-【材料分三层，含义完全不同，绝不能混】
+【材料分四层，含义完全不同，绝不能混】
 - 《正文》：作者的文章。**不是读者的观点**，只用来理解上下文。
   正文里的 `【引文】…【/引文】` 是**被作者引用进来的别人的话**（回帖里引用的提问、
   README 的 Note、新闻里转述的原话）：**不要把【引文】里的主张写成作者的判断**。
@@ -523,13 +544,19 @@ SYSTEM = """你是「谛听」阅读器里的知识编辑。你的任务不是�
   它**不是他的原创判断**，但它本身**可以沉淀**：读者摘出这段，说明这段对他有价值。
 - 《我的原话》：读者自己敲的字（对话里的提问、划线备注、批注）。
   **只有这一层是他的原创判断**。
+- 《全文笔记》：读者针对整篇手工整理的摘要/外部材料（如视频、音频无法划线时
+  自己贴进来的 AI 总结与要点）。它是**素材 / 他人观点，绝不是读者的原创判断**，
+  不代表读者认同其中说法；只能作为 quote 的来源，绝不作为《我的原话》
+  或「我的判断」来写 claim。
 - 《来源》：材料抬头那行，这条内容**是谁发布的**（订阅源）。claim 要写主体名时
   从这里取；想把它换成更通行的称呼（账号名 → 真人名），必须有材料里**别的依据**
   （比如引文里出现了「段总」），否则就照写来源里的名字 —— **不许凭记忆补人名**。
 
 【候选来源】
-- quote 可以来自《我的原话》（读者的原创判断）或《我划出的原文》（读者在意的事实/观点）。
-- 两层都能产出候选，但语义不同：前者是「我的结论」，后者是「我在意/认可的东西」。
+- quote 可以来自《我的原话》（读者的原创判断）、《我划出的原文》（读者在意的事实/观点）
+  或《全文笔记》（读者整理的素材/他人观点）。
+- 三层都能产出候选，但语义不同：前者是「我的结论」，后两者是「我在意/认可的素材」，
+  **绝不能把后两层说成读者自己的原创结论**。
 
 【五类判据，选最贴切的一个】
 - surprise 意外：与读者原有认知冲突，或他原本不知道的结论
@@ -539,7 +566,7 @@ SYSTEM = """你是「谛听」阅读器里的知识编辑。你的任务不是�
 - transfer 可迁移：能搬到别的领域的方法或结构
 
 【硬约束】
-1. 每条候选的 quote 必须**逐字**摘自《我的原话》或《我划出的原文》：
+1. 每条候选的 quote 必须**逐字**摘自《我的原话》、《我划出的原文》或《全文笔记》：
    不改写、不缩写、不拼接。抄不出逐字片段的想法一律不要输出——宁可少一条。
 2. claim 是**给三个月后的自己看的一句话**（≤40 字），必须能脱离 quote 独立读懂。
    - quote 是**证据**，claim 是**你的理解**，两者不是同一句话：
@@ -552,13 +579,14 @@ SYSTEM = """你是「谛听」阅读器里的知识编辑。你的任务不是�
      材料里没有的名字、数字、事件一律不许加。
    - **不许改变原话的动作方向**：卖 put 就是卖 put，不是买 put，也不等于「看好」；
      改写只负责把话说完整，不负责替他把意思改掉。
-   - quote 若来自《我划出的原文》，claim 要如实写成「读者在意/认可的事实或他人观点」，
-     **不要**把它说成读者自己的原创结论。
+   - quote 若来自《我划出的原文》或《全文笔记》，claim 要如实写成「读者在意/认可的事实
+     或他人观点」，**不要**把它说成读者自己的原创结论。
    - claim 与 quote 逐字相同（或只是 quote 里的连续一段）= 没理解，等于把原文当候选，
      这种会被程序直接丢弃，不要输出。
 3. 《正文》**永远不能作为 quote 的来源**。
-4. 如果《我的原话》和《我划出的原文》里都没有值得沉淀的东西（比如读者只是提问、
-   没表达看法、也没划出有价值的片段），返回 {"candidates": []}。这是**正确结果**，不要硬凑。
+4. 如果《我的原话》、《我划出的原文》和《全文笔记》里都没有值得沉淀的东西
+   （比如读者只是提问、没表达看法、也没划出有价值的片段），返回 {"candidates": []}。
+   这是**正确结果**，不要硬凑。
 5. domain 取 __DOMAINS__；confidence 取 high/medium/low（看读者原话有多明确）。
 6. 只输出 JSON，不要解释、不要 markdown 代码块。
 
@@ -584,15 +612,16 @@ def _system_prompt(force: bool = False) -> str:
             "允许从正文提取重要事实或观点，quote 标注为来自正文即可。"
         )
         prompt = prompt.replace(
-            "如果《我的原话》和《我划出的原文》里都没有值得沉淀的东西",
-            "如果《我的原话》、《我划出的原文》和《正文》里都没有值得沉淀的东西"
+            "如果《我的原话》、《我划出的原文》和《全文笔记》里都没有值得沉淀的东西",
+            "如果《我的原话》、《我划出的原文》、《全文笔记》和《正文》里都没有值得沉淀的东西"
         )
     return prompt
 
 
 def _material(source_type: str, source_id: str, words: dict, blk: dict) -> str:
-    """拼材料。★ 三个小标题本身就是说明书：模型的默认倾向是把清单里的东西
-    全当成「读者的观点」，光靠 SYSTEM 里的规则压不住，标签要写在数据旁边。"""
+    """拼材料。★ 小标题本身就是说明书：模型的默认倾向是把清单里的东西
+    全当成「读者的观点」，光靠 SYSTEM 里的规则压不住，标签要写在数据旁边。
+    ★ 全文笔记单独成段、不吃「我的原话」配额，避免长摘要把真批注整批截掉。"""
     limit = max(300, int(settings.WIKI_INGEST_ARTICLE_CHARS))
     # ★ 引用块边界走 `reporttext.body_text`：日报/周报、阅读时的对话、本模块
     #   三条链路共用同一个判据。这里原来自己写了一遍 `split_blockquotes` ——
@@ -624,7 +653,17 @@ def _material(source_type: str, source_id: str, words: dict, blk: dict) -> str:
         for i, h in enumerate(all_hs, 1):
             parts.append(f"{i}. 「{(h.get('quoted_text') or '').strip()}」")
 
-    items = words["items"]
+    # ★ 全文笔记单独成段、**不吃「我的原话」4000 字配额**：一段长摘要排前面
+    #   会把后面真正的批注/提问整批截掉；它归素材层，与 judge 隔开。
+    all_items = words["items"]
+    digests = [it for it in all_items if it.get("kind") == "digest"]
+    items = [it for it in all_items if it.get("kind") != "digest"]
+    if digests:
+        parts += ["", f"## 全文笔记（{len(digests)} 条；读者手工整理的摘要/外部材料，"
+                      "**素材 / 他人观点，不是读者的原创判断；只能当 quote 来源，绝不能当我的判断**）"]
+        for i, it in enumerate(digests, 1):
+            parts.append(f"{i}. {it['text']}")
+
     cap = max(200, int(settings.WIKI_INGEST_WORDS_CHARS))
     parts += ["", f"## 我的原话（{len(items)} 条；**我自己敲的字，只有这部分算我的判断**）"]
     used = 0
@@ -646,7 +685,8 @@ def verify_quotes(cands: list, words: dict, highlights: Optional[list] = None,
     """候选守卫：quote 的出处必须真实，claim 不能是 quote 的复制。
 
     返回 (kept, dropped)，kept 里每条带 `quote_from`：`mine`（我敲的字）、
-    `highlight`（我划出的原文）或 `article`（正文本身，仅 force 提炼时允许）。
+    `highlight`（我划出的原文）、`digest`（全文笔记 · 素材/他人观点）或
+    `article`（正文本身，仅 force 提炼时允许）。
     以及**锚点**：`mark_id` / `msg_id`（可空）。
     锚点 = 命中的那条具体记录（划线/批注/消息）的 id，是编译阶段拼精确深链
     的唯一事实源，不靠文本反查（见 my_words 里的 ★★ 说明）。
@@ -687,10 +727,12 @@ def verify_quotes(cands: list, words: dict, highlights: Optional[list] = None,
             continue
 
         # 先在「我的原话」里找命中（逐条带 id）
+        # ★ 全文笔记也在 words["items"] 里，但命中时标 `digest` 而不是 `mine` ——
+        #   否则手工整理的 AI 摘要会被认证成「我的判断」（项目核心纪律）。
         hit_mine = None
         for it in words["items"]:
             if q in norm(it["text"]):
-                cand = {"quote_from": "mine",
+                cand = {"quote_from": "digest" if it.get("kind") == "digest" else "mine",
                         "msg_id": it.get("msg_id"), "mark_id": it.get("mark_id")}
                 if hit_mine is None or len(it["text"]) < hit_mine[1]:
                     hit_mine = (cand, len(it["text"]))
@@ -801,7 +843,7 @@ def extract(source_type: str, source_id: str, force: bool = False) -> dict:
         return {"ok": False,
                 "err": f"这篇没有可沉淀的信号（我的字 + 划线摘录共 {signal_chars} 字，"
                        f"需要 ≥{need} 字）。先写点自己的判断（对话里说、或给划线加备注），"
-                       f"或划出几段你在意的原文，再来提炼。",
+                       f"或划出几段你在意的原文、给整篇记笔记，再来提炼。",
                 "batch": "", "created": 0, "dropped": [], "words_chars": words["chars"],
                 "n_words": len(words["items"])}
 
@@ -1068,7 +1110,8 @@ _DENY_WHY = {
     ("interest", "mine"): "我敲的字被降级成素材",
     ("interest", "article"): "正文事实被写成「我在意」（在意点只能来自我划的原文）",
 }
-_QF_ZH = {"mine": "我的原话", "highlight": "划出的原文", "article": "正文事实"}
+_QF_ZH = {"mine": "我的原话", "digest": "全文笔记（素材/他人观点）",
+          "highlight": "划出的原文", "article": "正文事实"}
 _SECTION_ZH = {"judge": "我的判断", "material": "事实/他人的观点", "interest": "我在意"}
 
 #: G5：结论词。「可能的联系」只许陈述「可能指向同一问题」，不许替我下结论。

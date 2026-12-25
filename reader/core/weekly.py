@@ -892,8 +892,11 @@ def week_marks(week_end, days: int = WINDOW_DAYS) -> dict:
                 "-created_at"
             )[:_MARK_SCAN]
         )
+        # ★ 全文笔记（digest）是整篇素材/他人观点，不是「我的批注」，
+        #   不进周报的「我的痕迹」素材（否则整段 AI 摘要会当成我的判断输出）。
         an_rows = list(
-            Annotation.objects.live().filter(source_type__in=["entry", "chat"]).order_by(
+            Annotation.objects.live().filter(
+                source_type__in=["entry", "chat"], kind="annotation").order_by(
                 "-created_at"
             )[:_MARK_SCAN]
         )

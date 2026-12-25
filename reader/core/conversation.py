@@ -147,8 +147,8 @@ def _header(blk: dict) -> list:
     return parts
 
 
-def _marks_sections(highlights, annotations) -> list:
-    """划线 / 批注两块（老路径与汇总共用）。
+def _marks_sections(highlights, annotations, digest=None) -> list:
+    """划线 / 批注 / 全文笔记几块（老路径与汇总共用）。
 
     ★★ 小标题本身就是说明书：划线那块必须写明「只表示我在意」，批注那块写明
       「我自己敲的字」。模型的默认倾向是把清单里的东西都当成「用户的观点」，
@@ -175,6 +175,11 @@ def _marks_sections(highlights, annotations) -> list:
                       % len(annotations)]
         for i, a in enumerate(annotations, 1):
             parts.append("%d. %s" % (i, (a.get("body") or "").strip()))
+    # ★ 全文笔记（整篇素材/他人观点）：无正文的视频/音频条目也能带着上下文「问AI」，
+    #   但归属必须与「我的批注」隔开，避免模型把 AI 摘要当成用户的判断。
+    if digest and (digest.get("body") or "").strip():
+        parts += ["", "## 全文笔记（素材 / 他人观点，不是我的判断）",
+                  (digest["body"] or "").strip()]
     return parts
 
 
@@ -271,7 +276,7 @@ def _chunk_material(blk: dict, chunk: str, i: int, n: int,
 
 
 def _reduce_material(blk, notes, highlights, annotations,
-                     total, n, failed) -> str:
+                     total, n, failed, digest=None) -> str:
     """汇总材料：抬头 + 按原顺序排列的全部分片笔记 + 我的划线与批注。"""
     parts = _header(blk)
     parts += ["", "## 全文取材笔记（正文共 %d 字，按顺序均衡分 %d 片）"
@@ -281,11 +286,11 @@ def _reduce_material(blk, notes, highlights, annotations,
                      "回答里必须说明覆盖缺口，不许假装读到了。" % len(failed))
     parts.append("")
     parts += notes
-    parts += _marks_sections(highlights, annotations)
+    parts += _marks_sections(highlights, annotations, digest=digest)
     return "\n".join(parts)
 
 
-def _material(blk: dict, highlights, annotations, body=None) -> str:
+def _material(blk: dict, highlights, annotations, body=None, digest=None) -> str:
     """把「正文 + 划线 + 批注」拼成一段材料（放 system 里）—— **短文老路径**。
 
     ★★ 这里**永远不截断正文**（2026-11-15）。原来有 `clip_quotes(limit)` 加一句
@@ -307,7 +312,7 @@ def _material(blk: dict, highlights, annotations, body=None) -> str:
 
     parts = _header(blk)
     parts += ["", "## 正文", body]
-    parts += _marks_sections(highlights, annotations)
+    parts += _marks_sections(highlights, annotations, digest=digest)
     return "\n".join(parts)
 
 
@@ -337,7 +342,8 @@ def history(conv, limit: Optional[int] = None):
     return list(reversed(rows)) if limit is not None else rows
 
 
-def _ask_chunked(blk, body, chunks, question, hist, data, on_delta=None) -> tuple:
+def _ask_chunked(blk, body, chunks, question, hist, data, on_delta=None,
+                 digest=None) -> tuple:
     """长文：逐片取材 → 一次汇总。返回 (text, err, note)。
 
     ★ on_delta（2026-11-19）：只有**汇总作答**那一次流式吐给前端；分片取材是
@@ -403,7 +409,7 @@ def _ask_chunked(blk, body, chunks, question, hist, data, on_delta=None) -> tupl
                                                  "failed": gap}
                          + "\n\n" + _reduce_material(
                              blk, notes, data["highlights"], data["annotations"],
-                             total, n, failed))}]
+                             total, n, failed, digest=digest))}]
     msgs += [{"role": m.role, "content": m.body} for m in hist]
     msgs.append({"role": "user", "content": question})
     if on_delta:
@@ -456,6 +462,7 @@ def ask(source_type: str, source_id: str, question: str, on_delta=None) -> dict:
         return {"ok": False, "err": "读不到这篇的正文（条目可能已删除）", "reply": ""}
 
     data = marks.list_marks(conv.source_type, conv.source_id)
+    digest = marks.get_note(conv.source_type, conv.source_id)
 
     # ★ 先取历史再落库本条，避免「历史里含本条 + 本次又发一次」的重复
     limit = max(0, int(settings.WIKI_CHAT_HISTORY))
@@ -474,7 +481,8 @@ def ask(source_type: str, source_id: str, question: str, on_delta=None) -> dict:
         # 短文老路径：一次调用、一个 token 都不多花（实测约 92% 的提问）
         messages = [{"role": "system",
                      "content": SYSTEM + "\n\n" + _material(
-                         blk, data["highlights"], data["annotations"], body=body)}]
+                         blk, data["highlights"], data["annotations"],
+                         body=body, digest=digest)}]
         messages += [{"role": m.role, "content": m.body} for m in hist]
         messages.append({"role": "user", "content": q})
         if on_delta:
@@ -494,7 +502,7 @@ def ask(source_type: str, source_id: str, question: str, on_delta=None) -> dict:
                 label=(blk["title"] or conv.source_id)[:40])
     else:
         text, err, note = _ask_chunked(blk, body, chunks, q, hist, data,
-                                       on_delta=on_delta)
+                                       on_delta=on_delta, digest=digest)
 
     if err or not text:
         log.warning("wiki 对话失败 %s/%s: %s", conv.source_type, conv.source_id,

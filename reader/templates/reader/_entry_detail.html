@@ -44,6 +44,11 @@
               title="用当前提示词重翻这篇正文（会替换现有译文；译文上的划线/批注可能落不了位）">重译</button>
       {% endif %}
       {% endif %}
+      {% comment %}
+      ★ 「记笔记」放在「问AI」左边：都是对整篇留下的东西，和翻译/原文/收起隔开。
+        面向全文的素材/他人观点（手工整理的摘要、视频音频要点等），不按来源特判。
+      {% endcomment %}
+      {% include "wiki/_note_trigger.html" with source_type="entry" source_id=entry.id has_note=note %}
       {% include "wiki/_ai_trigger.html" with source_type="entry" source_id=entry.id %}
       {% if entry.url %}
       <a class="orig-btn" href="{{ entry.url }}" target="_blank" rel="noopener"
@@ -74,6 +79,11 @@
   </div>
   {% endif %}
   <div class="detail-content" id="article-body-entry-{{ entry.id }}">{{ entry.content|safe }}</div>
+  {% comment %}
+  ★ 全文笔记（整篇素材/他人观点）：放在正文之后、相关阅读之前，不打断阅读；
+    正文为空（视频/音频订阅）时它紧接标题，一眼可见。带 data-mark-id 让 ?mk= 能落位。
+  {% endcomment %}
+  {% include "wiki/_note.html" with source_type="entry" source_id=entry.id note=note origin_url=entry.url %}
   {% comment %}
   ★ 正文译文（逐段对照）：译文块 data-trans 由后端 interleave_into_html 直接插在
     对应原文块后（真·在一起）。划线锚点靠两层保障零污染：后端 markrender._stream

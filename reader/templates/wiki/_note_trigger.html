@@ -1,0 +1,15 @@
+{% comment %}
+整篇「记笔记」入口（2026-12-22）：放详情页页头动作区，与「问AI」同类。
+
+★ 通用入口，不按视频/音频/文章特判：任何内容块都能留一段针对全文的素材或批注
+  （手工整理的 AI 摘要、播客要点、长文速记等）。
+★ 有笔记时加小圆点，提示「这篇已经记过」，点开就是编辑（一条来源一条）。
+★ 弹层由 app.js 复用现有 .mark-annotate-pop 样式，支持多行（Shift+Enter 换行）。
+{% endcomment %}
+<button class="ai-trigger note-trigger{% if has_note %} has-note{% endif %}" type="button"
+        id="note-trigger-{{ source_type }}-{{ source_id }}"
+        data-note-trigger
+        {% if oob %}hx-swap-oob="true"{% endif %}
+        data-source-type="{{ source_type }}" data-source-id="{{ source_id }}"
+        title="{% if has_note %}查看 / 修改这篇的全文笔记{% else %}为整篇记笔记（摘要或批注，支持多行）{% endif %}"
+        aria-label="记笔记">记笔记{% if has_note %}<span class="note-dot" aria-hidden="true">●</span>{% endif %}</button>

@@ -564,12 +564,15 @@ def hx_entry_detail(request, entry_id):
     try:
         from core import marks
         ctx["marks"] = marks.list_marks("entry", str(entry.id))
+        # ★ 全文笔记（整篇素材/他人观点）：与 marks 分开取，不进 undisplayed 列表
+        ctx["note"] = marks.get_note("entry", str(entry.id))
         # ★ 正文 inline 高亮回填（选中处原地高亮）
         ctx["entry"].content = marks.annotate_html(
             entry.content, ctx["marks"], ctx["marks_undisplayed"])
     except Exception as exc:  # noqa: BLE001
         log.warning("读取划线/批注失败 entry=%s: %s", entry_id, exc)
         ctx["marks"] = {"highlights": [], "annotations": [], "err": ""}
+        ctx["note"] = None
     # ★ 逐片对照：译文插到对应原文块后（真正"在一起"）。放在 annotate 之后，
     #   回填流此时只有原文；markrender._stream 另跳过 data-trans 做双保险。
     #   失败不拖垮正文（译文是增值）：还原为已回填高亮的原文即可。

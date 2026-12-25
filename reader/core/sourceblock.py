@@ -109,6 +109,25 @@ def load(source_type: str, source_id: str):
     return None
 
 
+def origin_url(source_type: str, source_id: str) -> str:
+    """某来源在**源站**的原始链接（外链）；取不到返回空串。
+
+    ★ 与 `load` / `source_url` 同一份取数纪律：全文笔记卡上的「打开原文 ↗」
+      和详情页标题/页脚指向同一个 `entry.url`，不在视图里另写一份查询。
+    """
+    st = (source_type or "").strip()
+    sid = (source_id or "").strip()
+    if st != "entry" or not sid.isdigit():
+        return ""
+    try:
+        from core.datasource import get_datasource
+        entry = get_datasource().get_entry(int(sid))
+        return (getattr(entry, "url", "") or "").strip() if entry is not None else ""
+    except Exception as exc:  # noqa: BLE001  外链是增值，取不到就别拖垮笔记卡
+        log.warning("取原文外链失败 entry/%s: %s", sid, exc)
+        return ""
+
+
 def source_note(blk) -> str:
     """材料抬头那行「来源：…」；没有订阅源时返回空串（不输出空标题）。
 

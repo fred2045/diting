@@ -22,6 +22,7 @@ import json
 import re
 import logging
 
+from django.conf import settings
 from django.utils import timezone
 
 from core.models import Annotation, Highlight, IngestCandidate, SOURCE_TYPES
@@ -153,7 +154,7 @@ def add_annotation(source_type, source_id, body, anchor=""):
         return False, {"err": "批注内容不能为空"}
     anchor_s = _anchor_json(anchor)
     old = (Annotation.objects
-           .filter(source_type=t, source_id=sid, body=text,
+           .filter(source_type=t, source_id=sid, kind="annotation", body=text,
                    deleted_at__isnull=False)
            .order_by("-id").first())
     if old is not None:
@@ -162,8 +163,97 @@ def add_annotation(source_type, source_id, body, anchor=""):
         old.save(update_fields=["deleted_at", "anchor"])
         return True, {"id": old.id, "restored": True}
     row = Annotation.objects.create(
-        source_type=t, source_id=sid, body=text, anchor=anchor_s)
+        source_type=t, source_id=sid, body=text, anchor=anchor_s, kind="annotation")
     return True, {"id": row.id}
+
+
+def _note_text(body) -> tuple:
+    """全文笔记正文归一 + 校验。返回 (text, err)。
+
+    ★ 保留多行：只统一 CRLF、去掉首尾空白，中间换行原样留着（TextField 天然多行）。
+    ★ 超限**拒收不截断** —— 与 tag/标签等写入口径一致：截断会让用户以为后半段
+      摘要也存下来了，属于静默丢数据（verify_wiki.py 有对应契约）。
+    """
+    text = (body or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not text:
+        return "", "全文笔记不能为空"
+    cap = max(100, int(getattr(settings, "WIKI_NOTE_MAX_CHARS", 6000)))
+    if len(text) > cap:
+        return "", f"全文笔记最多 {cap} 字（当前 {len(text)} 字），请精简后再存"
+    return text, ""
+
+
+def add_note(source_type, source_id, body):
+    """存/更新一条**全文笔记**（`Annotation.kind="digest"`）。
+
+    返回 (ok, payload)，payload = {'id', 'err', 'updated', 'restored'}。
+
+    ★ 一个来源一条、可原地编辑：活着的 digest 由条件唯一索引
+      `uniq_annotation_digest_live` 钉死，这里命中就更新 body、id 稳定 ——
+      深链 `?mk=<id>` 与 wiki 候选的 mark_id 不会因为改笔记而断掉。
+    ★ 软删后重写：优先复活最近一条软删的 digest（复用旧 id，同 add_highlight
+      的语义），而不是新建；截断的正文绝不复活成新行。
+    ★ 不复用 `add_annotation` 的「按 body 文本复活」判据：多行长文本稍改一个字
+      就会新建出第二条，违反「一条 entry 一条笔记」。
+    """
+    t, sid, err = validate_source(source_type, source_id)
+    if err:
+        return False, {"err": err}
+    text, err = _note_text(body)
+    if err:
+        return False, {"err": err}
+
+    row = (Annotation.objects.live()
+           .filter(source_type=t, source_id=sid, kind=Annotation.DIGEST)
+           .order_by("-id").first())
+    if row is not None:
+        if row.body != text:
+            row.body = text
+            row.save(update_fields=["body", "updated_at"])
+        return True, {"id": row.id, "updated": True}
+
+    old = (Annotation.objects
+           .filter(source_type=t, source_id=sid, kind=Annotation.DIGEST,
+                   deleted_at__isnull=False)
+           .order_by("-id").first())
+    if old is not None:
+        old.deleted_at = None
+        old.anchor = ""
+        old.body = text
+        old.save(update_fields=["deleted_at", "anchor", "body", "updated_at"])
+        return True, {"id": old.id, "restored": True}
+
+    row = Annotation.objects.create(
+        source_type=t, source_id=sid, body=text, kind=Annotation.DIGEST, anchor="")
+    return True, {"id": row.id}
+
+
+def delete_note(source_type, source_id):
+    """软删某个来源的全文笔记（清空即删除）。返回 (ok, payload)。
+
+    ★ 与 `add_note` 共用 `validate_source` 和 kind 判据；复用软删行，所以之后
+      重写笔记还能复活同一个 id，`?mk=` 与候选的 mark_id 不会断。
+    """
+    t, sid, err = validate_source(source_type, source_id)
+    if err:
+        return False, {"err": err}
+    n = (Annotation.objects.live()
+         .filter(source_type=t, source_id=sid, kind=Annotation.DIGEST)
+         .update(deleted_at=timezone.now()))
+    return True, {"deleted": bool(n)}
+
+
+def get_note(source_type, source_id):
+    """取某个来源的全文笔记（无则 None）。与 add_note 同一份 kind 判据。"""
+    row = (Annotation.objects.live()
+           .filter(source_type=(source_type or "").strip(),
+                   source_id=(source_id or "").strip(),
+                   kind=Annotation.DIGEST)
+           .order_by("-id").first())
+    if row is None:
+        return None
+    return {"id": row.id, "body": row.body, "created_at": row.created_at,
+            "updated_at": row.updated_at}
 
 
 def list_marks(source_type, source_id):
@@ -182,7 +272,11 @@ def list_marks(source_type, source_id):
     #   （ingest.signal_texts / _material 都走本函数），不做两套口径：不想要的
     #   东西既不该看见，也不该再喂给模型溯源。
     hs = Highlight.objects.live().filter(source_type=t, source_id=sid).order_by("created_at")
-    an = Annotation.objects.live().filter(source_type=t, source_id=sid).order_by("created_at")
+    # ★ 全文笔记（digest）**不进 marks 列表**：它是整篇素材，不是正文上的痕迹，
+    #   否则会被算成「N 条未落位批注」、正文渲染也会去给它找锚点。单独走 get_note。
+    an = (Annotation.objects.live()
+          .filter(source_type=t, source_id=sid, kind="annotation")
+          .order_by("created_at"))
     out["highlights"] = [{
         "id": h.id, "quoted_text": h.quoted_text, "note": h.note,
         "anchor": _anchor_obj(h.anchor), "created_at": h.created_at,
@@ -204,7 +298,8 @@ def mark_counts(source_type, source_id):
     if not t or not sid:
         return {"highlights": 0, "annotations": 0, "total": 0}
     h = Highlight.objects.live().filter(source_type=t, source_id=sid).count()
-    a = Annotation.objects.live().filter(source_type=t, source_id=sid).count()
+    a = (Annotation.objects.live()
+         .filter(source_type=t, source_id=sid, kind="annotation").count())
     return {"highlights": h, "annotations": a, "total": h + a}
 
 
@@ -465,8 +560,20 @@ def edit_mark(kind: str, mark_id, body) -> tuple:
         if not text:
             return False, "批注内容不能为空"
         try:
-            n = Annotation.objects.live().filter(id=int(mark_id)).update(body=text)
+            n = (Annotation.objects.live()
+                 .filter(id=int(mark_id), kind="annotation").update(body=text))
         except (ValueError, TypeError):
             return False, "批注 id 非法"
         return (True, "") if n else (False, "批注不存在")
+    if kind == "digest":
+        note_text, err = _note_text(body)
+        if err:
+            return False, err
+        try:
+            n = (Annotation.objects.live()
+                 .filter(id=int(mark_id), kind=Annotation.DIGEST)
+                 .update(body=note_text))
+        except (ValueError, TypeError):
+            return False, "全文笔记 id 非法"
+        return (True, "") if n else (False, "全文笔记不存在")
     return False, "未知标记类型"

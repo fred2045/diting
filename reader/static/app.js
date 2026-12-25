@@ -1755,9 +1755,11 @@
 
   function tryLocate() {
     if (locateMarkId) {
-      /* 正文里落位成功的划线是 `<mark data-mark=…>`；没落位的只存在于底部兜底列表 */
+      /* 正文里落位成功的划线是 `<mark data-mark=…>`；没落位的只存在于底部兜底列表；
+         全文笔记是 `.entry-note[data-mark-id=…]`，溯源 ?mk= 也要能落到它 */
       var m = document.querySelector('mark[data-mark="' + locateMarkId + '"]')
-           || document.querySelector('.mark-item[data-mark-id="' + locateMarkId + '"]');
+           || document.querySelector('.mark-item[data-mark-id="' + locateMarkId + '"]')
+           || document.querySelector('.entry-note[data-mark-id="' + locateMarkId + '"]');
       if (m && flashAndScroll(m)) locateMarkId = null;
     }
     if (locateMsgId) {
@@ -2583,7 +2585,7 @@
     var pop = document.createElement("div");
     pop.className = "mark-annotate-pop";
     var ta = document.createElement("textarea");
-    ta.placeholder = "写下你的批注…（回车提交）";
+    ta.placeholder = "写下你的批注…（回车提交，Shift+回车换行）";
     var actions = document.createElement("div");
     actions.className = "mark-annotate-actions";
     var okBtn = document.createElement("button");
@@ -2676,14 +2678,19 @@
       if (mk !== marksHoverEl) marksHoverBuild(mk);
       return;
     }
+    var noteBtn = e.target.closest("[data-note-trigger]");
+    if (noteBtn) {
+      noteOpenCompose(noteBtn);
+      return;
+    }
     var del = e.target.closest("[data-mark-del]");
     if (del) {
       var kind = del.getAttribute("data-mark-del");
       var id = del.getAttribute("data-id");
-      var marks = del.closest(".marks");
+      var marks = del.closest(".marks, .entry-note");
       if (!marks) return;
       /* ★ 删除不可逆，先确认；确认后 htmx 局部刷新（不跳顶） */
-      var label = kind === "highlight" ? "划线" : "批注";
+      var label = kind === "highlight" ? "划线" : (kind === "digest" ? "全文笔记" : "批注");
       if (!confirm("删除这条" + label + "？此操作不可撤销。")) return;
       marksHxPost("/wiki/mark/delete", {
         source_type: marks.getAttribute("data-source-type"),
@@ -2698,28 +2705,33 @@
     }
   });
 
-  /* 编辑弹框：**列表**与**正文 inline 高亮**共用这一套。
-     ★ 为什么要抽出来：两个入口（底部列表的「编辑」、hover 浮层的「编辑」）若各写
-       一份，占位文案/空值校验/提交字段迟早漂成两种行为。
-     ★ 划线编辑的是备注（note，可清空 = 撤掉备注），批注编辑的是正文（body，不可空）
-       —— 语义由后端 core.marks.edit_mark 定，这里只负责形态。
-     opts = {kind, id, cur, rect, source:{type,id}} */
+  /* 编辑弹框：**列表**、**正文 inline 高亮**与**全文笔记**共用这一套。
+     ★ 为什么要抽出来：多个入口若各写一份，占位文案/空值校验/提交字段迟早漂成
+       两种行为。
+     ★ 划线编辑的是备注（note，可清空 = 撤掉备注），批注编辑的是正文（body，不可空），
+       全文笔记（digest）编辑的是整篇素材（支持多行、限额由后端守；清空 = 删除）
+       —— 语义由后端 core.marks.edit_mark / add_note 定，这里只负责形态。
+     opts = {kind, id, cur, rect, source:{type,id}, compose?:bool} */
   function marksOpenEditor(opts) {
-    var kind = opts.kind === "annotation" ? "annotation" : "highlight";
+    var kind = opts.kind === "annotation" ? "annotation"
+             : (opts.kind === "digest" ? "digest" : "highlight");
     var id = opts.id;
     var source = opts.source;
-    if (!id || !source || !source.type || !source.id) return;
+    /* compose = 页头「记笔记」入口：一条来源一条、没有 id，提交走 /wiki/note */
+    if ((!id && !opts.compose) || !source || !source.type || !source.id) return;
     var rect = opts.rect || { left: 12, bottom: 12 };
     marksRemoveFloating();
     marksHoverHide();          /* hover 按钮让位，别和输入框叠在一起 */
 
     var pop = document.createElement("div");
-    pop.className = "mark-annotate-pop";
+    pop.className = "mark-annotate-pop" + (kind === "digest" ? " note-pop" : "");
     var ta = document.createElement("textarea");
     ta.value = opts.cur || "";
-    ta.placeholder = kind === "annotation"
+    ta.placeholder = kind === "digest"
+      ? "整理整篇的摘要 / 素材 / 批注…（回车保存，Shift+回车换行；清空保存即删除）"
+      : (kind === "annotation"
       ? "批注内容…（回车保存，Shift+回车换行）"
-      : "给这条划线写点备注…（回车保存，可留空以清除备注）";
+      : "给这条划线写点备注…（回车保存，可留空以清除备注）");
     var actions = document.createElement("div");
     actions.className = "mark-annotate-actions";
     var okBtn = document.createElement("button");
@@ -2737,6 +2749,21 @@
     marksPop = pop;
 
     function submit() {
+      if (kind === "digest") {
+        /* 全文笔记一条来源一条，新建与编辑都 upsert 到 /wiki/note（target 是 #note-…）；
+           清空保存即删除——否则「不能为空」会让用户没法通过清空来删掉笔记。 */
+        if (!ta.value.trim() && (opts.cur || "").trim()
+            && !confirm("清空全文笔记即删除这条笔记，确定吗？")) return;
+        marksRemoveFloating();
+        marksHoverHide();
+        window.htmx.ajax("POST", "/wiki/note", {
+          target: "#note-" + source.type + "-" + source.id,
+          swap: "outerHTML",
+          values: { source_type: source.type, source_id: source.id, body: ta.value },
+          headers: { "X-CSRFToken": getCookie("csrftoken") }
+        });
+        return;
+      }
       if (kind === "annotation" && !ta.value.trim()) {
         window.toast("批注内容不能为空", 2500); return;
       }
@@ -2763,17 +2790,37 @@
     setTimeout(function () { ta.focus(); }, 0);
   }
 
-  /* 底部列表的「编辑」按钮 → 同一套弹框 */
+  /* 底部列表 / 笔记卡的「编辑」按钮 → 同一套弹框 */
   function marksShowEditPop(btn) {
-    var marks = btn.closest(".marks");
+    var marks = btn.closest(".marks, .entry-note");
     if (!marks) return;
+    var kind = btn.getAttribute("data-mark-edit");
+    /* ★ 多行正文绝不塞进 data-cur 属性回读：从展示块 textContent 取 */
+    var cur = kind === "digest"
+      ? ((marks.querySelector(".entry-note-body") || {}).textContent || "")
+      : (btn.getAttribute("data-cur") || "");
     marksOpenEditor({
-      kind: btn.getAttribute("data-mark-edit"),
+      kind: kind,
       id: btn.getAttribute("data-id"),
-      cur: btn.getAttribute("data-cur") || "",
+      cur: cur,
       rect: btn.getBoundingClientRect(),
       source: { type: marks.getAttribute("data-source-type"),
                 id: marks.getAttribute("data-source-id") }
+    });
+  }
+
+  /* 页头「记笔记」按钮：一条来源一条，已有内容则预填以便直接改 */
+  function noteOpenCompose(btn) {
+    var st = btn.getAttribute("data-source-type");
+    var sid = btn.getAttribute("data-source-id");
+    if (!st || !sid) return;
+    var card = document.getElementById("note-" + st + "-" + sid);
+    var bodyEl = card && card.querySelector(".entry-note-body");
+    marksOpenEditor({
+      kind: "digest", compose: true,
+      cur: bodyEl ? bodyEl.textContent : "",
+      rect: btn.getBoundingClientRect(),
+      source: { type: st, id: sid }
     });
   }
 

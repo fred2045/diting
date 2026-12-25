@@ -732,7 +732,7 @@ check("★ 失配/无锚点的标记 id 被收集（静默降级必须有出口�
 # ★ 顺序契约：必须先渲染正文拿到 undisplayed，再渲染列表 —— 反了列表永远是空的
 # ★ 按 `def _mark_fragment(`（带左括号）切：只切 `def _mark_fragment` 会先命中
 #   `def _mark_fragment_chat`，于是校验的是对话那条分支，断言当场失效。
-_FRAG_SRC = read("apps/wiki/views.py").split("def _mark_fragment(")[1].split("def highlight")[0]
+_FRAG_SRC = read("apps/wiki/views.py").split("def _mark_fragment(")[1].split("def _note_fragment(")[0]
 check("★ _mark_fragment 先算正文 undisplayed 再渲染列表（顺序反了列表恒空）",
       _FRAG_SRC.index("_render_body(") < _FRAG_SRC.index('"wiki/_marks.html"'))
 check("★ 对话消息的标记走单独分支（消息级 source=chat），不混进文章路径",
@@ -782,6 +782,117 @@ check("★ 可编辑：urls 注册 mark/edit 且 core 有 edit_mark",
       and "edit_mark" in read("core/marks.py"))
 check("★ 可编辑：列表项带 data-mark-edit（事件委托，列表被整块替换）",
       "data-mark-edit" in MARKS_T)
+
+# ---- M2. 全文笔记（2026-12-22：整篇素材/他人观点，不是「我的判断」）----
+#   用户口径：针对全文、通用（视频/音频/文章都行）、一条 entry 一条、尽量多行、
+#   归属「素材/他人观点」。契约钉的是「绝不把 AI 摘要认证成我的判断」与
+#   「不因隔离而静默漏提炼」这两条同时成立。
+from core import conversation as conv_mod, ingest as ingest_mod, wiki_agent as wa_mod  # noqa: E402
+from django.conf import settings as dj_settings  # noqa: E402
+
+MODELS_T = read("core/models.py")
+MARKS_SRC = read("core/marks.py")
+INGEST_SRC = read("core/ingest.py")
+WIKI_SRC = read("core/wiki.py")
+NOTE_T = read("templates/wiki/_note.html")
+NOTE_TRIGGER_T = read("templates/wiki/_note_trigger.html")
+WIKI_VIEWS_T = read("apps/wiki/views.py")
+check("★ 全文笔记有 kind 判据与条件唯一索引（一条来源一条活笔记）",
+      'DIGEST = "digest"' in MODELS_T
+      and 'name="uniq_annotation_digest_live"' in MODELS_T
+      and os.path.exists(os.path.join(BASE, "core/migrations/0032_annotation_kind.py")))
+
+ok_, p1 = marks.add_note("entry", "4907", "第一段\n第二段\n\n第三段")
+check("★ 全文笔记保留多行（不折叠、不截断）",
+      ok_ is True and marks.get_note("entry", "4907")["body"] == "第一段\n第二段\n\n第三段")
+ok_, p2 = marks.add_note("entry", "4907", "改写后的\n摘要")
+check("★ 一条 entry 一条笔记，更新复用旧 id（深链稳定）",
+      ok_ is True and p2["id"] == p1["id"]
+      and marks.get_note("entry", "4907")["body"] == "改写后的\n摘要")
+check("★ 全文笔记不进 list_marks / mark_counts（不误报未落位或批注条数）",
+      marks.list_marks("entry", "4907") == {"highlights": [], "annotations": [], "err": ""}
+      and marks.mark_counts("entry", "4907")["total"] == 0)
+ok_, _cap_err = marks.add_note("entry", "4907", "x" * (int(dj_settings.WIKI_NOTE_MAX_CHARS) + 1))
+check("★★ 超长笔记拒收不截断（静默截断会让人以为后半段也存了）",
+      ok_ is False and "最多" in _cap_err.get("err", ""))
+marks.delete_annotation(p1["id"])
+ok_, p3 = marks.add_note("entry", "4907", "复活\n笔记")
+check("★ 软删后重写复用旧 id（同软删复活语义）",
+      ok_ is True and p3.get("restored") and p3["id"] == p1["id"])
+r = wiki_views.note(rf2.post("/wiki/note", {
+    "source_type": "entry", "source_id": "4907", "body": "A\nB"}))
+check("★ note 端点只吃 POST 且回笔记块片段",
+      wiki_views.note(rf2.get("/wiki/note")).status_code == 405
+      and 'id="note-entry-4907"' in r.content.decode()
+      and r.get("HX-Trigger", "").isascii())
+_r_del = wiki_views.note(rf2.post("/wiki/note", {
+    "source_type": "entry", "source_id": "4907", "body": "   \n  "}))
+check("★★ 清空保存即删除全文笔记（不能再被「不能为空」卡死）",
+      marks.get_note("entry", "4907") is None
+      and 'id="note-entry-4907"' in _r_del.content.decode()
+      and 'id="note-trigger-entry-4907"' in _r_del.content.decode()
+      and 'hx-swap-oob="true"' in _r_del.content.decode()
+      and json.loads(_r_del.get("HX-Trigger", "{}"))["wikiFlash"]["msg"] == "已删除全文笔记")
+ok_, p4 = marks.add_note("entry", "4907", "删后重写\n笔记")
+check("★ 清空删除后重写仍复用旧 id（软删语义不变）",
+      ok_ is True and p4["id"] == p3["id"])
+check("★ urls 注册 wiki/note，marks 端点顺带刷新笔记块 OOB",
+      '"wiki/note"' in read("apps/wiki/urls.py")
+      and "_note_fragment(request, source_type, source_id, oob=True)" in WIKI_VIEWS_T)
+
+w = ingest_mod.my_words("entry", "4907")
+check("★ my_words 收 digest 但标身份（台账指纹/信号字数自动生效，不静默漏提炼）",
+      any(it.get("kind") == "digest" for it in w["items"]))
+_fake_words = {"items": [
+    {"kind": "digest", "text": "摘" * 4500, "mark_id": 1},
+    {"kind": "annotation", "text": "我的真批注", "mark_id": 2},
+]}
+_mat = ingest_mod._material("entry", "4907", _fake_words, {"title": "T", "text": "正文"})
+check("★★ 全文笔记单独成段、不吃「我的原话」4000 字配额（长摘要不截掉真批注）",
+      "## 全文笔记" in _mat and "素材 / 他人观点" in _mat and "我的真批注" in _mat)
+_kept, _ = ingest_mod.verify_quotes(
+    [{"quote": "A", "claim": "读者整理的外部观点"}],
+    {"items": [{"kind": "digest", "text": "A\nB", "mark_id": p3["id"]}]})
+check("★★ 笔记命中标 quote_from=digest，绝不伪装成「我的判断」",
+      len(_kept) == 1 and _kept[0]["quote_from"] == "digest"
+      and _kept[0]["mark_id"] == p3["id"])
+check("★ SYSTEM 第四层 + force 提炼锚点仍在（改提示词别把 force 改回旧行为）",
+      "【材料分四层" in ingest_mod.SYSTEM
+      and "《全文笔记》" in ingest_mod.SYSTEM
+      and "《正文》**永远不能作为 quote 的来源**。" in ingest_mod._system_prompt(False)
+      and "用户强制提炼" in ingest_mod._system_prompt(True))
+check("★ 溯源分组与 polish 素材标签含 digest（审批/溯源区分得清）",
+      any(k == "digest" for k, _ in wa_mod.TRACE_GROUPS)
+      and "digest" in ingest_mod._QF_ZH
+      and '"digest": "全文笔记（素材/他人观点）"' in WIKI_SRC)
+check("★ 周报排除 digest（不把整段 AI 摘要当「我的批注」输出）",
+      'kind="annotation"' in read("core/weekly.py")
+      .split("an_rows = list(")[1].split("[:_MARK_SCAN]")[0])
+check("★ 对话上下文喂全文笔记，但归属与「我的批注」隔开",
+      "全文笔记（素材 / 他人观点，不是我的判断）" in read("core/conversation.py")
+      and "marks.get_note(" in read("core/conversation.py"))
+check("★ 详情页挂「记笔记」入口与笔记块",
+      'include "wiki/_note_trigger.html"' in ENTRY_DETAIL
+      and 'include "wiki/_note.html"' in ENTRY_DETAIL)
+check("★ 笔记块多行保留 + 可溯源（?mk= 落位 + 打开原文外链）",
+      "white-space: pre-wrap" in CSS and ".entry-note" in CSS
+      and "data-mark-id" in NOTE_T and "打开原文" in NOTE_T
+      and '.entry-note[data-mark-id="' in JS
+      and "def origin_url(" in read("core/sourceblock.py"))
+check("★ 记笔记 / 编辑 / 删除走统一委托，正文不塞进 HTML 属性",
+      "data-note-trigger" in NOTE_TRIGGER_T
+      and '"/wiki/note"' in JS and 'closest(".marks, .entry-note")' in JS
+      and "data-cur" not in NOTE_T)
+_NOTE_AJAX = JS.split('htmx.ajax("POST", "/wiki/note"')[1].split("});")[0]
+check("★★ /wiki/note 提交带 CSRF 头（漏了会 403，保存静默失败）",
+      '"X-CSRFToken": getCookie("csrftoken")' in _NOTE_AJAX)
+check("★★ 清空全文笔记保存即删除（前端不拦空、先确认、OOB 同步按钮圆点）",
+      "全文笔记不能为空" not in JS
+      and "清空全文笔记即删除" in JS
+      and 'id="note-trigger-{{ source_type }}-{{ source_id }}"' in NOTE_TRIGGER_T
+      and "has_note" in NOTE_TRIGGER_T
+      and 'render_to_string("wiki/_note_trigger.html"' in WIKI_VIEWS_T)
+Annotation.objects.all().delete()
 
 # —— 选中即标注的「不打断阅读」契约（二次迭代）——
 #   用户实测三个问题：划线后跳顶部（整页 reload）、点批注无输入框（mousedown

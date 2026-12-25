@@ -2225,7 +2225,8 @@ def save_draft(slug: str, body: str, *, drop_fm=(), set_fm=None) -> tuple:
 _LIST_ID_RE = re.compile(r"^\s*-\s+`#(\d+)(?:-copy)?`", re.M)
 
 #: 候选来源的中文标签（polish 素材 / 溯源区共用一份口径，别各写一遍）。
-_QF_ZH = {"mine": "我的原话", "highlight": "划出的原文", "article": "正文事实"}
+_QF_ZH = {"mine": "我的原话", "digest": "全文笔记（素材/他人观点）",
+          "highlight": "划出的原文", "article": "正文事实"}
 
 
 def candidate_list_text(ids: list, details: dict) -> str:

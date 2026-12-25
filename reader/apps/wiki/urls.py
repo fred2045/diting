@@ -87,6 +87,8 @@ urlpatterns = [
     # 划线 / 批注（阶段 1：锚定 (source_type, source_id)，软引用）
     path("wiki/highlight", views.highlight, name="wiki_highlight"),
     path("wiki/annotation", views.annotation, name="wiki_annotation"),
+    # 全文笔记（整篇素材/他人观点，一条来源一条，多行）：与 marks 同源不同语义
+    path("wiki/note", views.note, name="wiki_note"),
     path("wiki/mark/delete", views.mark_delete, name="wiki_mark_delete"),
     path("wiki/mark/edit", views.mark_edit, name="wiki_mark_edit"),
     # 对话（阶段 2.1）：GET 懒加载片段，POST 提问/清空。

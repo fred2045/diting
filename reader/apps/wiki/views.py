@@ -2236,10 +2236,53 @@ def _mark_fragment(request, source_type, source_id, flash="", err=""):
     }, request=request)
     if body_html is not None:
         html += body_html
+    # ★ 全文笔记不进 marks 列表，但编辑/删除它走的是同一套 mark 端点：
+    #   顺带把笔记块 OOB 刷新，保证任何标记动作后两处都是最新状态。
+    html += _note_fragment(request, source_type, source_id, oob=True)
 
     resp = HttpResponse(html)
     if flash:
         resp["HX-Trigger"] = json.dumps({"wikiFlash": {"msg": flash}})
+    return resp
+
+
+def _note_fragment(request, source_type, source_id, *, err="", oob=False):
+    """整篇笔记卡片段（新增/编辑/删除共用这一份渲染）。
+
+    ★ 顺带 OOB 刷新页头「记笔记」按钮的小圆点：笔记增删后按钮状态必须同步，
+      否则删完还亮着点、记完却没点，人只能靠刷新页面确认。
+    """
+    note = marks.get_note(source_type, source_id)
+    html = render_to_string("wiki/_note.html", {
+        "source_type": source_type, "source_id": source_id,
+        "note": note,
+        "origin_url": sourceblock.origin_url(source_type, source_id),
+        "err": err, "oob": oob,
+    }, request=request)
+    html += render_to_string("wiki/_note_trigger.html", {
+        "source_type": source_type, "source_id": source_id,
+        "has_note": bool(note), "oob": True,
+    }, request=request)
+    return html
+
+
+# mutex-ok: 痕迹记录。用户口径是「暂停的是触发，不是记录」：编译期间笔记照常落库。
+@require_POST
+def note(request):
+    """存/更新一条全文笔记；**正文清空 = 删除**（素材/他人观点，一条来源一条，多行保留）。"""
+    st = (request.POST.get("source_type") or "").strip()
+    sid = (request.POST.get("source_id") or "").strip()
+    body = request.POST.get("body")
+    if not (body or "").strip():
+        ok, payload = marks.delete_note(st, sid)
+        msg = ("已删除全文笔记" if payload.get("deleted") else "全文笔记已为空") if ok else payload["err"]
+    else:
+        ok, payload = marks.add_note(st, sid, body)
+        msg = (("已更新全文笔记" if payload.get("updated") else
+                "已恢复全文笔记" if payload.get("restored") else "已记全文笔记")
+               if ok else payload["err"])
+    resp = HttpResponse(_note_fragment(request, st, sid, err="" if ok else payload["err"]))
+    resp["HX-Trigger"] = json.dumps({"wikiFlash": {"msg": msg}})
     return resp
 
 
@@ -2287,10 +2330,10 @@ def mark_delete(request):
     kind = (request.POST.get("kind") or "").strip()
     mark_id = (request.POST.get("id") or "").strip()
     cites = (marks.mark_ref_count(kind, mark_id)
-             if kind in ("highlight", "annotation") else 0)
+             if kind in ("highlight", "annotation", "digest") else 0)
     if kind == "highlight":
         ok = marks.delete_highlight(mark_id)
-    elif kind == "annotation":
+    elif kind in ("annotation", "digest"):
         ok = marks.delete_annotation(mark_id)
     else:
         ok = False

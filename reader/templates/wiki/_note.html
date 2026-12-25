@@ -1,0 +1,35 @@
+{% comment %}
+整篇的「全文笔记」（Annotation.kind="digest"，2026-12-22）。
+
+★ 与划线/批注的区别：它不锚在正文某句话上，而是对**整篇**留下的素材/他人观点
+  （手工整理的 AI 摘要、视频/音频的要点等）。归属是「素材/他人观点」，不是「我的判断」：
+  提炼时只供给 quote、绝不进 judge；在溯源区单独成组「全文笔记 · 素材/他人观点」。
+★ 一条来源一条、可就地编辑（id 稳定，`?mk=` 与候选的 mark_id 才能落位）。
+★ 单一根节点 `#note-<type>-<id>`：htmx 新增/编辑/删除统一替换这一块；
+  `oob=1` 时带 `hx-swap-oob="true"`，供 marks 端点顺带刷新。
+★ 多行正文靠 CSS `white-space: pre-wrap` 保留换行；绝不把 body 塞进 HTML 属性回读。
+{% endcomment %}
+<div class="entry-note{% if not note %} is-empty{% endif %}"
+     id="note-{{ source_type }}-{{ source_id }}"
+     data-source-type="{{ source_type }}" data-source-id="{{ source_id }}"
+     {% if note %}data-mark-id="{{ note.id }}"{% endif %}
+     {% if oob %}hx-swap-oob="true"{% endif %}>
+  {% if note %}
+  <div class="entry-note-head">
+    <b>全文笔记</b>
+    <span class="meta">素材 / 他人观点 · {{ note.updated_at|date:"m-d H:i" }}</span>
+    {% if origin_url %}
+    <a class="entry-note-origin" href="{{ origin_url }}" target="_blank" rel="noopener"
+       title="在新标签页打开原文：{{ origin_url }}">打开原文 ↗</a>
+    {% endif %}
+  </div>
+  <div class="entry-note-body">{{ note.body }}</div>
+  <div class="entry-note-foot">
+    <button class="mark-del" type="button" data-mark-edit="digest" data-id="{{ note.id }}"
+            title="编辑这条全文笔记">编辑</button>
+    <button class="mark-del" type="button" data-mark-del="digest" data-id="{{ note.id }}"
+            title="删除这条全文笔记">删</button>
+  </div>
+  {% endif %}
+  {% if err %}<div class="marks-err">{{ err }}</div>{% endif %}
+</div>

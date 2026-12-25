@@ -105,6 +105,7 @@ def live_candidates() -> dict:
 #: `kind`（知识类型轴）与此正交，不参与分组。
 #: 最后一组是显式可见的「未标注来源」，不让 `quote_from` 为空的候选静默混进素材组。
 TRACE_GROUPS = (("mine", "我的判断"),
+                ("digest", "全文笔记 · 素材/他人观点"),
                 ("article", "事实 / 他人的观点"),
                 ("highlight", "素材 / 我在意"),
                 ("", "未标注来源"))
