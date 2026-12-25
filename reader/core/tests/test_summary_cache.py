@@ -147,3 +147,34 @@ class GenerationParamsNotInKeyTest(SimpleTestCase):
                 summary._s3_pass([item], stats2, None)
                 self.assertEqual(call2.call_count, 0)
         self.assertEqual(stats2["reused"]["s3"], 1)
+
+
+class S3ChunkCapTest(SimpleTestCase):
+    """★ 2026-12-24：单篇分片封顶 10 片，防超长 README 吃光单次调用闸。"""
+
+    def test_long_body_capped_at_ten_chunks_without_dropping_tail(self):
+        from unittest.mock import patch
+        from core import summary
+
+        body = "START_MARK\n" + "\n\n".join(
+            f"第 {i} 段。" + "内容" * 80 for i in range(400)) + "\nEND_MARK"
+        item = {"id": 9, "feed_id": 1, "category_id": 2, "title": "超长文",
+                "text": body[:600], "raw_text": body, "raw_len": len(body),
+                "kind": "normal", "summary": "", "truncated": False,
+                "url": "https://e.com/9", "rated": True, "level": 2,
+                "published_at": None}
+        stats = {"calls": 0, "tokens": 0, "reasoning_tokens": 0,
+                 "s3": 0, "s2": 0, "s1": 0, "s0": 0,
+                 "reused": {"s3": 0, "s2": 0, "s1": 0},
+                 "truncated": [], "errors": [], "budget_stop": False,
+                 "gate_stop": False, "cite_missing": []}
+        with override_settings(SUMMARY_CACHE_ENABLED=False):
+            with patch.object(summary, "_call",
+                              return_value=("摘要" * 30, "")) as call:
+                summary._s3_pass([item], stats, None)
+        # 10 片压缩 + 1 次合并 = 11 次；片数超过 10 时是加长每片，不是丢尾
+        self.assertEqual(call.call_count, 11)
+        self.assertEqual(stats["s3"], 1)
+        chunk_users = [c.args[2] for c in call.call_args_list[:10]]
+        self.assertIn("START_MARK", chunk_users[0])
+        self.assertIn("END_MARK", chunk_users[-1])

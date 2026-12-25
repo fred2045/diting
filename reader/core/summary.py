@@ -423,13 +423,16 @@ def _s3_one(it, body, stats, run_id, reserve, no_cache=False):
 def _s3_chunked(it, body, stats, run_id, reserve, no_cache=False):
     """超长全文分片压缩再合并。返回 (text, err)。
 
-    ★ 复用 conversation.split_body 的均衡切片（不丢字、断在段落/引文边界、
-      片数无上限），逐片「压缩笔记」后一次性合并成 100–200 字摘要。
+    ★ 复用 conversation.split_body 的均衡切片（不丢字、断在段落/引文边界），
+      逐片「压缩笔记」后一次性合并成 100–200 字摘要。
       单片失败继续、笔记里写明缺口，全部失败才认输 —— 与 wiki 分片同一取舍。
+    ★ 片数封顶 10（2026-12-24：两条 GitHub README 各吃掉 50/45 次调用，把
+      单次 200 次的调用闸提前打满、S2/S1 全跳过）。走 split_body 的 max_chunks
+      而非「只取前 10 片」：超限自动加长每片、全文照读，不丢后半篇。
     """
     from core import conversation
 
-    chunks = conversation.split_body(body, settings.SUMMARY_S3_CHUNK_CHARS, 9999)
+    chunks = conversation.split_body(body, settings.SUMMARY_S3_CHUNK_CHARS, 10)
     n = len(chunks)
     if n <= 1:
         # 切片后仍是单片（理论上到不了这里，除非 chunk_chars 被调大）
